@@ -430,6 +430,13 @@ class SettingsStore:
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                         (_SETTINGS_KEY, json.dumps(stored, ensure_ascii=False), time.time()),
                     )
+                    # 修改伪射手 Token / API 地址后清除其熔断冻结状态（旧凭据导致的冻结不应拖累新配置）
+                    if (self._config.assrt_token != new_cfg.assrt_token
+                            or self._config.assrt_api_base != new_cfg.assrt_api_base):
+                        try:
+                            con.execute("DELETE FROM provider_state WHERE provider='assrt'")
+                        except sqlite3.Error:
+                            pass
             finally:
                 con.close()
             self._config = new_cfg

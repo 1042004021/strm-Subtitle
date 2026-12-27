@@ -57,13 +57,16 @@ def _close_providers(providers: list[SubtitleProvider]) -> None:
 def run_sync(cfg: Config, logger: logging.Logger, status: Optional[LiveStatus] = None) -> RunStats:
     """执行一轮同步。配置/网络等致命错误向上抛出，由调用方决定退出或等下轮重试。"""
     http = HttpClient(user_agent=USER_AGENT)
-    providers = create_providers(cfg, http, logger)
-    if not providers:
-        raise ConfigError("没有可用的字幕源：请设置 ASSRT_TOKEN（或启用 xunlei 字幕源）")
-    emby = EmbyClient(cfg.emby_url, cfg.emby_api_key, http, logger) if cfg.emby_url else None
+    # 伪射手熔断状态持久化在 SQLite；DRY-RUN 不写状态库，使用内存熔断
     state: Optional[State] = None
     if not cfg.dry_run:
         state = State(cfg.db_path).init()
+    providers = create_providers(cfg, http, logger, state=state)
+    if not providers:
+        if state is not None:
+            state.close()
+        raise ConfigError("没有可用的字幕源：请设置 ASSRT_TOKEN（或启用 xunlei 字幕源）")
+    emby = EmbyClient(cfg.emby_url, cfg.emby_api_key, http, logger) if cfg.emby_url else None
     try:
         engine = SyncEngine(cfg, providers, emby, state, logger, status=status)
         stats = engine.run()

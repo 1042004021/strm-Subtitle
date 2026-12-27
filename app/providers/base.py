@@ -31,5 +31,9 @@ class SubtitleProvider(ABC):
         """连通性/凭据自检，成功返回说明文字，失败抛异常。"""
         return f"{self.name} 已配置"
 
+    def freeze_reason(self):
+        """字幕源被熔断冻结时返回原因，否则返回 None；普通字幕源无需实现。"""
+        return None
+
     def close(self) -> None:
         """释放资源（可选）。"""

@@ -9,6 +9,8 @@ from app.naming import (
     detect_sidecar_subtitles,
     existing_tokens_satisfy,
     extract_season_episode,
+    missing_target_languages,
+    target_language_satisfied,
     is_meaningful_name,
     normalize_emby_stream_language,
     normalize_existing_language,
@@ -70,6 +72,24 @@ class TestLanguage(unittest.TestCase):
         for bad in ("", None, "unknown", "sdh", "default"):
             with self.subTest(bad=bad):
                 self.assertIsNone(normalize_existing_language(bad))
+
+    def test_chinese_targets_are_alternatives(self):
+        # 单个具体目标仍保留原语义（供字幕源候选过滤用）
+        self.assertFalse(existing_tokens_satisfy("zh-cn", {"zh-tw"}))
+        # 已有字幕满足判定：简/繁/粤任意一种中文字幕即满足任意中文目标
+        for target in ("zh-cn", "zh-tw", "zh-ca"):
+            for toks in ({"zh-cn"}, {"zh-tw"}, {"zh-ca"}, {"zh"}, {"ze"}):
+                self.assertTrue(target_language_satisfied(target, toks), (target, toks))
+        self.assertFalse(target_language_satisfied("zh-cn", {"en"}))
+        self.assertTrue(target_language_satisfied("en", {"en"}))
+        self.assertFalse(target_language_satisfied("ja", {"zh-cn"}))
+        # 目标语言列表：中文组整组满足，不残留另一种简繁
+        self.assertEqual(missing_target_languages(["zh-cn", "zh-tw"], {"zh-cn"}), [])
+        self.assertEqual(missing_target_languages(["zh-cn", "zh-tw"], {"zh-tw"}), [])
+        self.assertEqual(missing_target_languages(["zh-cn", "zh-tw", "en"], {"zh-tw", "en"}), [])
+        self.assertEqual(missing_target_languages(["zh-cn", "zh-tw"], set()), ["zh-cn", "zh-tw"])
+        self.assertEqual(missing_target_languages(["zh-cn", "zh-tw", "en"], {"zh-cn"}), ["en"])
+        self.assertEqual(missing_target_languages(["en", "ja"], {"zh-cn"}), ["en", "ja"])
 
     def test_existing_tokens_satisfy(self):
         self.assertTrue(existing_tokens_satisfy("zh-cn", {"zh-cn"}))

@@ -189,7 +189,7 @@ def normalize_existing_language(raw: object) -> Optional[str]:
 
 
 def existing_tokens_satisfy(target: str, tokens: Iterable[str]) -> bool:
-    """已有字幕语言 token 集合是否满足目标语言。"""
+    """已有字幕语言 token 集合是否满足目标语言（单个具体目标，不做简繁替代）。"""
     toks = set(tokens)
     if not toks:
         return False
@@ -205,6 +205,31 @@ def existing_tokens_satisfy(target: str, tokens: Iterable[str]) -> bool:
         return True
     base = target.split("-")[0]
     return base != target and base in toks
+
+
+# 中文目标变体（简/繁/粤）互为替代：有一种中文字幕就算满足中文需求，
+# 不再要求简体和繁体各下一份。
+CHINESE_TARGET_LANGUAGES = ("zh-cn", "zh-tw", "zh-ca")
+
+
+def target_language_satisfied(target: str, tokens: Iterable[str]) -> bool:
+    """已有字幕是否满足目标语言；中文简/繁/粤只要存在任意一种即视为满足。"""
+    toks = set(tokens)
+    if not toks:
+        return False
+    if target in CHINESE_TARGET_LANGUAGES:
+        return any(existing_tokens_satisfy(alt, toks) for alt in CHINESE_TARGET_LANGUAGES)
+    return existing_tokens_satisfy(target, toks)
+
+
+def missing_target_languages(target_langs: Iterable[str], tokens: Iterable[str]) -> list[str]:
+    """按目标语言顺序返回缺失语言；中文目标组已有任意一种时整组视为满足。"""
+    toks = set(tokens)
+    return [lang for lang in target_langs if not target_language_satisfied(lang, toks)]
+
+
+def is_chinese_target(lang: str) -> bool:
+    return lang in CHINESE_TARGET_LANGUAGES
 
 
 _OUTPUT_TAG_SPECIAL = {
@@ -339,7 +364,7 @@ def find_sidecar_file_for_language(media_path: str, dir_entries: Iterable[str], 
         if parsed is None:
             continue
         toks, is_unlabeled = parsed
-        if toks and existing_tokens_satisfy(lang, toks):
+        if toks and target_language_satisfied(lang, toks):
             return os.path.join(directory, entry)
         if is_unlabeled and unlabeled_file is None:
             unlabeled_file = os.path.join(directory, entry)

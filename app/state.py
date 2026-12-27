@@ -66,6 +66,13 @@ CREATE TABLE IF NOT EXISTS media (
 );
 CREATE INDEX IF NOT EXISTS idx_media_missing ON media(missing_langs);
 CREATE INDEX IF NOT EXISTS idx_media_kind ON media(kind);
+CREATE TABLE IF NOT EXISTS provider_state (
+    provider             TEXT PRIMARY KEY,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    frozen_until         REAL NOT NULL DEFAULT 0,
+    last_error           TEXT NOT NULL DEFAULT '',
+    updated_at           REAL NOT NULL DEFAULT 0
+);
 """
 
 
@@ -216,7 +223,11 @@ class State:
         existing = [x for x in (row[0] or "").split(",") if x]
         if language and language not in existing:
             existing.append(language)
-        missing = [x for x in (row[1] or "").split(",") if x and x != language]
+        # 中文简/繁/粤互为替代：拿到任意一种后，其余中文目标语言一并不再缺失
+        drop = {language}
+        if language in ("zh-cn", "zh-tw", "zh-ca"):
+            drop |= {"zh-cn", "zh-tw", "zh-ca"}
+        missing = [x for x in (row[1] or "").split(",") if x and x not in drop]
         conn.execute(
             "UPDATE media SET existing_langs=?, missing_langs=?, updated_at=? WHERE path=?",
             (",".join(sorted(existing)), ",".join(missing), float(now), media_path),
@@ -329,6 +340,71 @@ class State:
                 )
                 updated += 1
         return updated
+
+    # ------------------------------------------------------------------
+    # 字幕源熔断状态（如伪射手连续失败后冻结 24 小时）
+    # ------------------------------------------------------------------
+    def get_provider_state(self, provider: str) -> dict:
+        row = self._db().execute(
+            "SELECT consecutive_failures, frozen_until, last_error, updated_at FROM provider_state WHERE provider=?",
+            (provider,),
+        ).fetchone()
+        if not row:
+            return {"consecutive_failures": 0, "frozen_until": 0.0, "last_error": "", "updated_at": 0.0}
+        return {
+            "consecutive_failures": int(row[0] or 0),
+            "frozen_until": float(row[1] or 0.0),
+            "last_error": str(row[2] or ""),
+            "updated_at": float(row[3] or 0.0),
+        }
+
+    def record_provider_failure(
+        self, provider: str, now: float, error: str = "", *, threshold: int = 3, freeze_seconds: float = 24 * 3600.0
+    ) -> dict:
+        """记录一次字幕源失败；连续失败达到 threshold 后冻结 freeze_seconds 秒。"""
+        conn = self._db()
+        with conn:
+            row = conn.execute(
+                "SELECT consecutive_failures, frozen_until FROM provider_state WHERE provider=?",
+                (provider,),
+            ).fetchone()
+            failures = int(row[0] or 0) + 1 if row else 1
+            frozen_until = float(row[1] or 0.0) if row else 0.0
+            if failures >= max(1, int(threshold)):
+                frozen_until = float(now) + float(freeze_seconds)
+            conn.execute(
+                """
+                INSERT INTO provider_state(provider, consecutive_failures, frozen_until, last_error, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(provider) DO UPDATE SET
+                    consecutive_failures=excluded.consecutive_failures,
+                    frozen_until=excluded.frozen_until,
+                    last_error=excluded.last_error,
+                    updated_at=excluded.updated_at
+                """,
+                (provider, failures, frozen_until, (error or "")[:500], float(now)),
+            )
+        return {"consecutive_failures": failures, "frozen_until": frozen_until}
+
+    def record_provider_success(self, provider: str, now: float) -> None:
+        """字幕源调用成功：清零连续失败次数并解除冻结（没有失败记录时不写库）。"""
+        conn = self._db()
+        row = conn.execute(
+            "SELECT consecutive_failures, frozen_until FROM provider_state WHERE provider=?",
+            (provider,),
+        ).fetchone()
+        if not row or (int(row[0] or 0) == 0 and float(row[1] or 0.0) == 0.0):
+            return
+        with conn:
+            conn.execute(
+                "UPDATE provider_state SET consecutive_failures=0, frozen_until=0, last_error='', updated_at=? WHERE provider=?",
+                (float(now), provider),
+            )
+
+    def reset_provider_state(self, provider: str) -> None:
+        conn = self._db()
+        with conn:
+            conn.execute("DELETE FROM provider_state WHERE provider=?", (provider,))
 
     def totals(self) -> dict[str, int]:
         row = self._db().execute(

@@ -770,7 +770,8 @@ class TestEngineModes(EngineCase):
         st.close()
 
     def test_max_subs_per_item(self):
-        for max_subs, expect_tw in ((1, False), (2, True)):
+        # 简体和繁体互为替代：即使把上限调到 2，已有/下载到一种中文后也不会再下另一种
+        for max_subs in (1, 2):
             with self.subTest(max_subs=max_subs):
                 root = self.tmp / f"case{max_subs}"
                 write_file(root / "media/movies/Both (2020)/Both (2020).mkv")
@@ -802,14 +803,93 @@ class TestEngineModes(EngineCase):
                 p = XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)
                 st = State(cfg.db_path).init()
                 stats = self.make_engine(cfg, [p], None, st).run()
-                self.assertEqual(stats.downloaded, max_subs)
+                self.assertEqual(stats.downloaded, 1)
                 zh_file = root / "media/movies/Both (2020)/Both (2020).zh-CN.srt"
                 tw_file = root / "media/movies/Both (2020)/Both (2020).zh-TW.srt"
                 self.assertTrue(zh_file.is_file())
-                self.assertEqual(tw_file.exists(), expect_tw)
-                # 同一轮内第二次搜索命中迅雷缓存，只发一次 HTTP 查询
+                self.assertFalse(tw_file.exists())
+                # 下载到简体后不再搜索/下载繁体
                 self.assertEqual(len(xl.requests_for("/oracle/subtitle")), 1)
+                # 媒体快照也视为中文已满足（不残留 zh-tw 缺失）
+                row = st._db().execute(
+                    "SELECT existing_langs, missing_langs FROM media WHERE path=?",
+                    (str(root / "media/movies/Both (2020)/Both (2020).mkv"),),
+                ).fetchone()
+                self.assertEqual(tuple(row), ("zh-cn", ""))
                 st.close()
+
+
+    def test_existing_chinese_variant_satisfies_all_chinese_targets(self):
+        # 已有简体：目标 zh-cn,zh-tw 都不再缺失；已有繁体：目标只有 zh-cn 时也不下载简体
+        write_file(self.media / "movies/HaveCN (2020)/HaveCN (2020).mkv")
+        write_file(self.media / "movies/HaveCN (2020)/HaveCN (2020).zh-CN.srt", b"cn")
+        write_file(self.media / "movies/HaveTW (2021)/HaveTW (2021).mkv")
+        write_file(self.media / "movies/HaveTW (2021)/HaveTW (2021).zh-TW.srt", b"tw")
+        xl = self.add_server(lambda req: (200, {}, {"code": 0, "data": []}))
+        cfg = self.make_cfg(SUBTITLE_LANGS="zh-cn,zh-tw", SUBTITLE_PROVIDERS="xunlei")
+        http = http_client()
+        p = XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)
+        st = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, [p], None, st).run()
+        self.assertEqual(stats.scanned_items, 2)
+        self.assertEqual(stats.skipped_existing, 2)
+        self.assertEqual(stats.missing_items, 0)
+        self.assertEqual(stats.downloaded, 0)
+        self.assertEqual(xl.requests_for("/oracle/subtitle"), [])
+        rows = {
+            Path(r[0]).name: (r[1], r[2])
+            for r in st._db().execute("SELECT path, existing_langs, missing_langs FROM media").fetchall()
+        }
+        self.assertEqual(rows["HaveCN (2020).mkv"], ("zh-cn", ""))
+        self.assertEqual(rows["HaveTW (2021).mkv"], ("zh-tw", ""))
+        st.close()
+
+        # 目标只有 zh-cn 时，已有繁体也算满足
+        cfg2 = self.make_cfg(SUBTITLE_LANGS="zh-cn", SUBTITLE_PROVIDERS="xunlei", DB_PATH=str(self.tmp / "data2/state.db"))
+        st2 = State(cfg2.db_path).init()
+        stats2 = self.make_engine(cfg2, [p], None, st2).run()
+        self.assertEqual(stats2.skipped_existing, 2)
+        self.assertEqual(stats2.missing_items, 0)
+        st2.close()
+
+    def test_chinese_variant_and_other_language_both_filled(self):
+        # 目标 zh-cn,zh-tw,en、上限 2：下载到简体后不再下繁体，但仍继续补英语
+        media_file = self.media / "movies/Tri (2020)/Tri (2020).mkv"
+        write_file(media_file)
+        xl_base: dict = {}
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": [
+                    xunlei_row(name="Tri.chs.srt", simple_name="简体[SRT]三语(2020)", url=xl_base["url"] + "/xl/tri-chs.srt", languages=["简体"], duration=0, cid="C1"),
+                    xunlei_row(name="Tri.cht.srt", simple_name="繁体[SRT]三语(2020)", url=xl_base["url"] + "/xl/tri-cht.srt", languages=["繁体"], duration=0, cid="C2"),
+                    xunlei_row(name="Tri.eng.srt", simple_name="英语[SRT]三语(2020)", url=xl_base["url"] + "/xl/tri-eng.srt", languages=["英语"], duration=0, cid="E1"),
+                ]}
+            if req["path"] == "/xl/tri-chs.srt":
+                return 200, {}, make_srt(["简体"])
+            if req["path"] == "/xl/tri-cht.srt":
+                return 200, {}, make_srt(["繁體"])
+            if req["path"] == "/xl/tri-eng.srt":
+                return 200, {}, make_srt(["English"])
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        xl_base["url"] = xl.url
+        cfg = self.make_cfg(
+            SUBTITLE_LANGS="zh-cn,zh-tw,en", MAX_SUBS_PER_ITEM="2", SUBTITLE_PROVIDERS="xunlei",
+        )
+        http = http_client()
+        p = XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)
+        st = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, [p], None, st).run()
+        self.assertEqual(stats.downloaded, 2)
+        self.assertTrue(media_file.with_name("Tri (2020).zh-CN.srt").is_file())
+        self.assertTrue(media_file.with_name("Tri (2020).en.srt").is_file())
+        self.assertFalse(media_file.with_name("Tri (2020).zh-TW.srt").exists())
+        row = st._db().execute("SELECT existing_langs, missing_langs FROM media WHERE path=?", (str(media_file),)).fetchone()
+        self.assertEqual(row[1], "")
+        self.assertEqual(set(row[0].split(",")), {"zh-cn", "en"})
+        st.close()
 
 
 class TestEmbyClient(EngineCase):

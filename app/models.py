@@ -25,6 +25,10 @@ class ProviderAuthError(SubtitleProviderError):
     """字幕源凭据无效（如伪射手 Token 错误）。"""
 
 
+class ProviderFrozenError(SubtitleProviderError):
+    """字幕源连续失败过多，被临时冻结（冷却期内不再调用）。"""
+
+
 class QuotaExceededError(SubtitleProviderError):
     """字幕源请求配额 / 频率超限。"""
 

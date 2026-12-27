@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import unquote, urlparse
 
 from ..archives import extract_archive, detect_archive_kind
+from ..breaker import ProviderBreaker
 from ..http import HttpClient, HttpError
 from ..models import (
     DownloadedSubtitle,
@@ -401,10 +402,12 @@ class AssrtProvider(SubtitleProvider):
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         max_queries: int = 4,
+        breaker: Optional[ProviderBreaker] = None,
     ):
         self.token = (token or "").strip()
         self.http = http
         self.logger = logger
+        self.breaker = breaker
         base = (api_base or "https://api.assrt.net/v1").rstrip("/")
         if not base.endswith("/v1"):
             base += "/v1"
@@ -417,6 +420,24 @@ class AssrtProvider(SubtitleProvider):
         self._search_cache: "OrderedDict[tuple[str, bool], list[dict]]" = OrderedDict()
 
     # ------------------------------------------------------------------
+    def freeze_reason(self) -> Optional[str]:
+        """已冻结时返回原因（供引擎/面板展示）；未冻结返回 None。"""
+        if self.breaker is None:
+            return None
+        return self.breaker.frozen_reason()
+
+    def _ensure_available(self) -> None:
+        if self.breaker is not None:
+            self.breaker.ensure_available()
+
+    def _breaker_success(self) -> None:
+        if self.breaker is not None:
+            self.breaker.record_success()
+
+    def _breaker_failure(self, error: object) -> None:
+        if self.breaker is not None:
+            self.breaker.record_failure(error)
+
     def _throttle(self) -> None:
         if self.min_interval <= 0:
             return
@@ -427,9 +448,11 @@ class AssrtProvider(SubtitleProvider):
                 self._sleep(wait)
         self._last_request = self._clock()
 
-    def _api_get(self, path: str, params: dict[str, Any]) -> dict:
+    def _api_get(self, path: str, params: dict[str, Any], *, bypass_freeze: bool = False) -> dict:
         if not self.token:
             raise ProviderAuthError("未设置 ASSRT_TOKEN（在 assrt.net 用户面板获取 Token）")
+        if not bypass_freeze:
+            self._ensure_available()
         self._throttle()
         url = f"{self.api_base}{path}"
         headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json"}
@@ -439,18 +462,30 @@ class AssrtProvider(SubtitleProvider):
             code, msg = _parse_err_body(e.body)
             low = msg.lower()
             if e.status == 429 or code == 30900 or "exceed" in low or "rate limit" in low or "too many" in low:
-                raise QuotaExceededError(f"伪射手 API 请求超出配额或频率限制（{msg or e.status}）") from e
+                err = QuotaExceededError(f"伪射手 API 请求超出配额或频率限制（{msg or e.status}）")
+                self._breaker_failure(err)
+                raise err from e
             if code in (20001, 1) or e.status in (401, 403) or "invalid token" in low or "no such user" in low:
-                raise ProviderAuthError(f"伪射手 Token 无效（{msg or e.status}），请检查 ASSRT_TOKEN") from e
+                err = ProviderAuthError(f"伪射手 Token 无效（{msg or e.status}），请检查 ASSRT_TOKEN")
+                self._breaker_failure(err)
+                raise err from e
             if code == 20900:
+                # 正常的“未找到字幕”响应，说明服务本身可达
+                self._breaker_success()
                 raise _AssrtCodeError(20900, msg or "subtitle not found") from e
-            raise SubtitleProviderError(f"伪射手 API 请求失败（HTTP {e.status}）: {msg or e}") from e
+            err = SubtitleProviderError(f"伪射手 API 请求失败（HTTP {e.status}）: {msg or e}")
+            self._breaker_failure(err)
+            raise err from e
         try:
             data = resp.json()
         except ValueError as e:
-            raise SubtitleProviderError("伪射手 API 返回非 JSON 数据") from e
+            err = SubtitleProviderError("伪射手 API 返回非 JSON 数据")
+            self._breaker_failure(err)
+            raise err from e
         if not isinstance(data, dict):
-            raise SubtitleProviderError("伪射手 API 返回格式异常")
+            err = SubtitleProviderError("伪射手 API 返回格式异常")
+            self._breaker_failure(err)
+            raise err
         code = data.get("status", 0)
         if code not in (0, None, "0"):
             try:
@@ -459,14 +494,25 @@ class AssrtProvider(SubtitleProvider):
                 code_int = -1
             msg = str(data.get("errmsg") or data.get("message") or "")
             if code_int == 30900:
-                raise QuotaExceededError("伪射手 API 请求超出配额（30900），请降低请求频率或稍后重试")
+                err = QuotaExceededError("伪射手 API 请求超出配额（30900），请降低请求频率或稍后重试")
+                self._breaker_failure(err)
+                raise err
             if code_int in (20001, 1):
-                raise ProviderAuthError(f"伪射手 Token 无效（{msg or code_int}），请检查 ASSRT_TOKEN")
-            raise _AssrtCodeError(code_int, msg)
+                err = ProviderAuthError(f"伪射手 Token 无效（{msg or code_int}），请检查 ASSRT_TOKEN")
+                self._breaker_failure(err)
+                raise err
+            if code_int in (101, 20900):
+                # 关键词过短 / 没有匹配字幕属于正常响应，不计入服务失败
+                self._breaker_success()
+                raise _AssrtCodeError(code_int, msg)
+            err = _AssrtCodeError(code_int, msg)
+            self._breaker_failure(err)
+            raise err
+        self._breaker_success()
         return data
 
     def check(self) -> str:
-        data = self._api_get("/sub/search", {"q": "Inception", "cnt": 1})
+        data = self._api_get("/sub/search", {"q": "Inception", "cnt": 1}, bypass_freeze=True)
         subs = _extract_subs(data)
         return f"伪射手 API 可用（测试搜索返回 {len(subs)} 条）"
 
@@ -527,6 +573,7 @@ class AssrtProvider(SubtitleProvider):
         return subs
 
     def search(self, item: MediaItem, language: str) -> list[SubtitleCandidate]:
+        self._ensure_available()
         for q, is_file in self._queries(item):
             subs = self._search_raw(q, is_file)
             candidates = self._build_candidates(subs, item, language)
@@ -638,14 +685,20 @@ class AssrtProvider(SubtitleProvider):
         try:
             resp = self.http.request("GET", url, headers={"Accept": "*/*"}, retries=2)
         except HttpError as e:
-            raise DownloadError(f"下载字幕文件失败（HTTP {e.status or '网络错误'}）: {e}") from e
+            err = DownloadError(f"下载字幕文件失败（HTTP {e.status or '网络错误'}）: {e}")
+            # 网络错误 / 限流 / 5xx 计入源服务失败；4xx 单文件失效不冻结整个源
+            if e.status == 0 or e.status == 429 or e.status >= 500:
+                self._breaker_failure(err)
+            raise err from e
         if not resp.body:
             raise DownloadError("下载的字幕文件为空")
         if len(resp.body) > MAX_ARCHIVE_BYTES:
             raise DownloadError("下载的字幕包过大")
+        self._breaker_success()
         return resp.body
 
     def download(self, candidate: SubtitleCandidate) -> DownloadedSubtitle:
+        self._ensure_available()
         sid = str(candidate.meta.get("id") or candidate.candidate_id)
         try:
             detail = self._api_get("/sub/detail", {"id": sid})

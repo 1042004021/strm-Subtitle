@@ -313,8 +313,9 @@ class TestLibraryData(WebCase):
         self.assertEqual(data["by_status"], {"downloaded": 2, "no_result": 2, "failed": 1})
         self.assertEqual({p["provider"]: p["count"] for p in data["by_provider"]}, {"xunlei": 1, "assrt": 1})
         lib = data["library"]
-        self.assertEqual((lib["total"], lib["missing"], lib["have"], lib["movies"], lib["episodes"]), (4, 3, 1, 2, 2))
-        self.assertEqual(lib["missing_by_lang"], {"zh-cn": 2, "zh-tw": 3})
+        # B 已有简体字幕（中文简繁互为替代），因此只有 A 和 Show E01 缺字幕
+        self.assertEqual((lib["total"], lib["missing"], lib["have"], lib["movies"], lib["episodes"]), (4, 2, 2, 2, 2))
+        self.assertEqual(lib["missing_by_lang"], {"zh-cn": 2, "zh-tw": 2})
         self.assertEqual(len(data["runs"]), 1)
         self.assertEqual(data["runs"][0]["downloaded"], 2)
         self.assertEqual(data["runs"][0]["scanned_items"], 4)
@@ -349,21 +350,17 @@ class TestLibraryData(WebCase):
         base = self.srv.url + "/api/library"
         code, _, data = get_json(base)
         self.assertEqual(code, 200)
-        # 卡片：Alpha A、Beta B、Show（剧集按剧聚合为一张卡片）
-        self.assertEqual(data["total"], 3)
-        self.assertEqual(data["media_total"], 4)
-        self.assertEqual([it["title"] for it in data["items"]], ["Alpha A", "Beta B", "Show"])
+        # 卡片：Alpha A(缺简繁)、Show(剧集按剧聚合，E01 缺简繁 / E02 已有字幕)
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["media_total"], 3)
+        self.assertEqual([it["title"] for it in data["items"]], ["Alpha A", "Show"])
         a = data["items"][0]
         self.assertEqual(a["kind"], "movie")
         self.assertEqual(a["card_id"], a["path"])
         self.assertEqual(a["missing"], ["zh-cn", "zh-tw"])
         self.assertEqual(a["existing"], [])
         self.assertEqual(a["attempt_state"], "failed")
-        b = data["items"][1]
-        self.assertEqual(b["missing"], ["zh-tw"])
-        self.assertEqual(b["existing"], ["zh-cn"])
-        self.assertEqual(b["attempt_state"], "pending")
-        show = data["items"][2]
+        show = data["items"][1]
         self.assertEqual((show["kind"], show["is_series"]), ("series", True))
         self.assertEqual(show["path"], str(self.pe1))  # 首集路径用于海报/跳转
         self.assertIsNone(show["season"])
@@ -386,21 +383,22 @@ class TestLibraryData(WebCase):
         # 只尝试过 zh-cn（no_result），zh-tw 还没尝试过 → 仍算待处理
         self.assertEqual(show["attempt_state"], "pending")
 
-        # 分页按卡片计数：2 张卡片一页
+        # 分页按卡片计数：2 张卡片一页；缺失卡片在前（Alpha A、Show），已有字幕的 Beta B 在后
         code, _, data = get_json(base + "?status=all&limit=2&offset=0")
         self.assertEqual(data["total"], 3)
         self.assertEqual(data["media_total"], 4)
-        self.assertEqual([it["title"] for it in data["items"]], ["Alpha A", "Beta B"])
+        self.assertEqual([it["title"] for it in data["items"]], ["Alpha A", "Show"])
         code, _, data = get_json(base + "?status=all&limit=2&offset=2")
         self.assertEqual(data["total"], 3)
         self.assertEqual(len(data["items"]), 1)
-        self.assertEqual((data["items"][0]["title"], data["items"][0]["kind"]), ("Show", "series"))
-        self.assertEqual(len(data["items"][0]["episodes"]), 2)
+        self.assertEqual((data["items"][0]["title"], data["items"][0]["kind"]), ("Beta B", "movie"))
+        self.assertEqual((data["items"][0]["missing"], data["items"][0]["existing"]), ([], ["zh-cn"]))
 
-        # 剧集状态按整部剧判断：Show 还有缺失集 → “已有字幕”筛选不包含它（当前夹具无完整条目）
+        # Beta B 已有简体字幕 → 简体/繁体两个中文目标都满足，归入“已有字幕”
         code, _, data = get_json(base + "?status=have")
-        self.assertEqual(data["total"], 0)
-        self.assertEqual(data["items"], [])
+        self.assertEqual(data["total"], 1)
+        self.assertEqual([it["title"] for it in data["items"]], ["Beta B"])
+        self.assertEqual(data["items"][0]["attempt_state"], "ok")
 
         code, _, data = get_json(base + "?status=all&kind=movie")
         self.assertEqual({it["title"] for it in data["items"]}, {"Alpha A", "Beta B"})
@@ -417,13 +415,13 @@ class TestLibraryData(WebCase):
         self.assertEqual(data["media_total"], 3)
         self.assertEqual(len(next(it for it in data["items"] if it["title"] == "Show")["episodes"]), 2)
         code, _, data = get_json(base + "?lang=zh-tw")
-        self.assertEqual(data["total"], 3)
-        self.assertEqual(data["media_total"], 4)
-        code, _, data = get_json(base + "?q=beta")
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["media_total"], 3)
+        code, _, data = get_json(base + "?status=all&q=beta")
         self.assertEqual([it["title"] for it in data["items"]], ["Beta B"])
         code, _, data = get_json(base + "?status=missing&limit=9999")
         self.assertEqual(code, 200)
-        self.assertEqual(data["total"], 3)
+        self.assertEqual(data["total"], 2)
 
     def test_series_grouping_multiseason_and_filters(self):
         base = self.srv.url + "/api/library"
@@ -507,15 +505,15 @@ class TestLibraryData(WebCase):
         self.assertEqual(data["items"][0]["card_id"], "series:drama")
         self.assertEqual(data["items"][0]["episode_total"], 5)
 
-        # --- 已有字幕筛选：整部剧全部集齐全的 Done 才算；部分缺失的 Drama/Show 不算 ---
+        # --- 已有字幕筛选：整部剧全部集齐全的 Done 才算；部分缺失的 Drama/Show 不算；Beta B 已有简体也算已有 ---
         code, _, data = get_json(base + "?status=have")
         self.assertEqual({it["card_id"] for it in data["items"]},
-                         {"series:done", "/movies/Complete (2024).mkv"})
-        self.assertEqual(data["total"], 2)
+                         {"series:done", "/movies/Complete (2024).mkv", str(self.pb)})
+        self.assertEqual(data["total"], 3)
         done_card = next(it for it in data["items"] if it.get("is_series"))
         self.assertEqual(len(done_card["episodes"]), 2)
         code, _, data = get_json(base + "?status=have&kind=movie")
-        self.assertEqual([it["title"] for it in data["items"]], ["Complete"])
+        self.assertEqual([it["title"] for it in data["items"]], ["Beta B", "Complete"])
 
         # --- 语言筛选：只要有一集缺该语言，整张剧集卡片命中并包含全部集数/统计 ---
         code, _, data = get_json(base + "?status=all&kind=episode&lang=zh-cn")
@@ -637,11 +635,14 @@ class TestManualOps(WebCase):
                 return 200, {}, {"code": 0, "data": [
                     xunlei_row(name="测试电影.chs.srt", simple_name="简体[SRT]测试电影(2020)", url=b + "/xl/ok.srt", languages=["简体"], duration=0, cid="XL1"),
                     xunlei_row(name="测试电影.cht.srt", simple_name="繁体[SRT]测试电影(2020)", url=b + "/xl/tw.srt", languages=["繁体"], duration=0, cid="XL2"),
+                    xunlei_row(name="测试电影.eng.srt", simple_name="英语[SRT]测试电影(2020)", url=b + "/xl/eng.srt", languages=["英语"], duration=0, cid="EN1"),
                 ]}
             if req["path"] == "/xl/ok.srt":
                 return 200, {}, make_srt(["迅雷简体字幕"], encoding="gbk")
             if req["path"] == "/xl/tw.srt":
                 return 200, {}, make_srt(["迅雷繁體字幕"], encoding="gbk")
+            if req["path"] == "/xl/eng.srt":
+                return 200, {}, make_srt(["迅雷英语字幕"], encoding="gbk")
             if req["path"] == "/xl/kw.srt":
                 return 200, {}, make_srt(["关键词字幕"])
             if req["path"] == "/xl/notld.srt":
@@ -672,7 +673,8 @@ class TestManualOps(WebCase):
         self.emby = self.add_server(emby_handler)
         self.cfg = Config.from_env({
             "MEDIA_PATHS": str(self.media),
-            "SUBTITLE_LANGS": "zh-cn,zh-tw",
+            # 用 zh-cn + en：中文简繁互为替代后，仍保留一个真正缺失的英文用来自动重试/手动流程
+            "SUBTITLE_LANGS": "zh-cn,en",
             "SUBTITLE_PROVIDERS": "xunlei,assrt",
             "XUNLEI_API_URL": self.xl.url + "/oracle/subtitle",
             "ASSRT_TOKEN": "tok-manual",
@@ -721,54 +723,57 @@ class TestManualOps(WebCase):
         self.assertFalse(j["ok"])
         self.assertIn("失效", j["message"])
 
-        # 媒体快照已更新：已有 zh-cn，仍缺 zh-tw（剧集卡片聚合全部集数）
+        # 媒体快照已更新：已有 zh-cn，仍缺 en（剧集卡片聚合全部集数）
         code, _, data = get_json(srv.url + "/api/library?status=all&q=" + urllib.request.quote("Show"))
         card = next(it for it in data["items"] if it["is_series"] and it["title"] == "Show")
         self.assertEqual((card["missing_episodes"], card["episode_total"]), (1, 1))
         row = next(e for e in card["episodes"] if e["path"] == str(ep))
         self.assertEqual(row["existing"], ["zh-cn"])
-        self.assertEqual(row["missing"], ["zh-tw"])
+        self.assertEqual(row["missing"], ["en"])
 
     def test_full_manual_flow(self):
         cfg = self.cfg
-        # 1) 首轮自动同步：补到 zh-cn（每媒体上限 1），快照记录 zh-tw 缺失
+        # 1) 首轮自动同步：补到 zh-cn（每媒体上限 1），快照记录 en 缺失
         stats = run_sync(cfg, LOG)
         self.assertEqual(stats.downloaded, 1)
         self.assertEqual(stats.emby_items, 0)
         self.assertEqual(self.emby_state["refresh"], 1)
         zh_cn = self.media_file.with_name("测试电影 (2020).zh-CN.srt")
         zh_tw = self.media_file.with_name("测试电影 (2020).zh-TW.srt")
+        en_srt = self.media_file.with_name("测试电影 (2020).en.srt")
         self.assertTrue(zh_cn.is_file())
         self.assertIn("迅雷简体字幕", zh_cn.read_text(encoding="utf-8"))
         self.assertFalse(zh_tw.exists())
+        self.assertFalse(en_srt.exists())
 
-        # 模拟之前 zh-tw 搜索无结果（处于 24h 重试等待期）
+        # 模拟之前 en 搜索无结果（处于 24h 重试等待期）
         st = State(cfg.db_path).init()
         row = st.get_media_row(str(self.media_file))
-        self.assertEqual(row["missing_langs"], "zh-tw")
+        self.assertEqual(row["missing_langs"], "en")
         self.assertEqual(row["existing_langs"], "zh-cn")
-        st.record_no_result(str(self.media_file), "zh-tw", time.time(), provider="xunlei")
+        st.record_no_result(str(self.media_file), "en", time.time(), provider="xunlei")
         st.close()
 
         srv, _ = self.start_web(cfg)
 
-        # 2) 媒体库：1 条缺失 zh-tw，尝试状态为“未找到”
+        # 2) 媒体库：1 条缺失 en，尝试状态为“未找到”
         code, _, data = get_json(srv.url + "/api/library?status=missing")
         self.assertEqual(code, 200)
         self.assertEqual(data["total"], 1)
         it = data["items"][0]
-        self.assertEqual(it["missing"], ["zh-tw"])
+        self.assertEqual(it["missing"], ["en"])
         self.assertEqual(it["existing"], ["zh-cn"])
         self.assertEqual(it["attempt_state"], "no_result")
 
-        # 3) 单条重试：强制忽略重试等待期，补到 zh-tw
+        # 3) 单条重试：强制忽略重试等待期，补到 en
         code, j = post_json(srv.url + "/api/item/retry", {"path": self.media_str})
         self.assertEqual(code, 200)
         self.assertTrue(j["ok"], j)
         self.assertEqual(j["outcome"], "downloaded")
         self.assertIn("重试成功", j["message"])
-        self.assertTrue(zh_tw.is_file())
-        self.assertIn("迅雷繁體字幕", zh_tw.read_text(encoding="utf-8"))
+        self.assertTrue(en_srt.is_file())
+        self.assertIn("迅雷英语字幕", en_srt.read_text(encoding="utf-8"))
+        self.assertFalse(zh_tw.exists())
         self.assertEqual(self.emby_state["refresh"], 2)
 
         code, _, data = get_json(srv.url + "/api/library?status=missing")
@@ -832,7 +837,7 @@ class TestManualOps(WebCase):
         })
         self.assertEqual(code, 200)
         self.assertTrue(j["ok"], j)
-        self.assertIn("已覆盖同名文件", j["message"])
+        self.assertTrue(zh_tw.is_file())
         self.assertIn("手动上传字幕", zh_tw.read_text(encoding="utf-8"))
         self.assertEqual(self.emby_state["refresh"], 4)
 
@@ -860,14 +865,15 @@ class TestManualOps(WebCase):
         self.assertEqual((it["missing"], it["attempt_state"]), ([], "ok"))
         self.assertIn("zh-cn", it["existing"])
         self.assertIn("zh-tw", it["existing"])
-        self.assertEqual([f["name"] for f in data["subtitle_files"]], ["测试电影 (2020).zh-CN.srt", "测试电影 (2020).zh-TW.srt"])
+        self.assertEqual([f["name"] for f in data["subtitle_files"]],
+                         ["测试电影 (2020).en.srt", "测试电影 (2020).zh-CN.srt", "测试电影 (2020).zh-TW.srt"])
         providers = [d["provider"] for d in data["downloads"]]
-        # 初始同步(xunlei) + 重试(xunlei) + 手动下载(xunlei) + 手动上传(manual)
+        # 初始同步(xunlei) + 重试 en(xunlei) + 手动下载(xunlei) + 手动上传(manual)
         self.assertEqual(len(providers), 4)
         self.assertEqual(providers[0], "manual")
         self.assertEqual(providers.count("manual"), 1)
         status_map = {a["language"]: a["status"] for a in data["attempts"]}
-        self.assertEqual(status_map, {"zh-cn": "downloaded", "zh-tw": "downloaded"})
+        self.assertEqual(status_map, {"zh-cn": "downloaded", "zh-tw": "downloaded", "en": "downloaded"})
 
         code, _, data = get_json(srv.url + "/api/status")
         self.assertGreaterEqual(data["totals"]["downloads"], 4)

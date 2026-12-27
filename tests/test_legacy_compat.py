@@ -282,11 +282,12 @@ class TestOldDownloadedReconcile(unittest.TestCase):
             r[0]: (r[1], r[2], r[3])
             for r in st._db().execute("SELECT path, existing_langs, missing_langs, unlabeled FROM media").fetchall()
         }
-        self.assertEqual(rows[self.details["A"]], ("zh-cn", "zh-tw", 0))
-        self.assertEqual(rows[self.details["B"]], ("zh-cn", "zh-tw", 0))
+        # 已有任意一种中文字幕（zh-CN / zh-TW / chs）即视为简繁两个目标都已满足
+        self.assertEqual(rows[self.details["A"]], ("zh-cn", "", 0))
+        self.assertEqual(rows[self.details["B"]], ("zh-cn", "", 0))
         self.assertEqual(rows[self.details["C"]], ("", "zh-cn,zh-tw", 0))
         self.assertEqual(rows[self.details["D"]], ("", "", 1))
-        self.assertEqual(rows[self.details["E"]], ("zh-cn", "zh-tw", 0))
+        self.assertEqual(rows[self.details["E"]], ("zh-cn", "", 0))
 
         # 2) attempts 状态校对：已有对应字幕的旧 no_result 记录 → downloaded（subtitle_path 指向实际文件）
         def att(letter: str, lang: str):
@@ -300,26 +301,32 @@ class TestOldDownloadedReconcile(unittest.TestCase):
         self.assertEqual(b_zh[0], "downloaded")
         self.assertTrue(b_zh[1].endswith("B (2021).zh-CN.srt"))
         self.assertIsNone(b_zh[2])
-        self.assertEqual(att("B", "zh-tw")[0], "no_result")          # zh-tw 仍缺，保持原记录
+        # 已有简体字幕时，旧的 zh-tw no_result/failed 记录也视为已满足（指向实际中文字幕文件）
+        b_tw = att("B", "zh-tw")
+        self.assertEqual(b_tw[0], "downloaded")
+        self.assertTrue(b_tw[1].endswith("B (2021).zh-CN.srt"))
+        self.assertIsNone(b_tw[2])
         self.assertEqual(att("C", "zh-cn")[0], "failed")             # 确实无字幕，保持 failed/原错误
         self.assertEqual(att("C", "zh-cn")[2], "old network error")
         e_zh = att("E", "zh-cn")
         self.assertEqual(e_zh[0], "downloaded")
         self.assertTrue(e_zh[1].endswith("E (2024).chs.srt"))
-        self.assertEqual(att("E", "zh-tw"), ("failed", None, "old error"))
+        e_tw = att("E", "zh-tw")
+        self.assertEqual(e_tw[0], "downloaded")
+        self.assertTrue(e_tw[1].endswith("E (2024).chs.srt"))
+        self.assertIsNone(e_tw[2])
         # 旧下载历史保留且不会重复写
         self.assertEqual(st._db().execute("SELECT COUNT(*) FROM downloads").fetchone()[0], 1)
         self.assertEqual(st._db().execute("SELECT source_id FROM downloads").fetchone()[0], "OLD1")
 
-        # 3) 面板/统计：B/E 已算「已有 zh-cn」，缺失列表只剩真正缺的
+        # 3) 面板/统计：有中文（简/繁/粤任一）即不算缺失，缺失列表只剩真正没字幕的 C
         summ = _library_summary(self.db)
-        self.assertEqual((summ["total"], summ["missing"], summ["have"]), (5, 4, 1))
-        self.assertEqual(summ["missing_by_lang"], {"zh-cn": 1, "zh-tw": 4})
+        self.assertEqual((summ["total"], summ["missing"], summ["have"]), (5, 1, 4))
+        self.assertEqual(summ["missing_by_lang"], {"zh-cn": 1, "zh-tw": 1})
         lib = _read_library(self.db, status="missing", limit=10, offset=0)
         by_name = {Path(it["path"]).name: (it["missing"], it["existing"], it["attempt_state"]) for it in lib["items"]}
-        self.assertEqual(by_name["A (2020).strm"], (["zh-tw"], ["zh-cn"], "pending"))
-        self.assertEqual(by_name["B (2021).strm"], (["zh-tw"], ["zh-cn"], "no_result"))
-        self.assertEqual(by_name["E (2024).strm"], (["zh-tw"], ["zh-cn"], "failed"))
+        self.assertEqual(list(by_name.keys()), ["C (2022).strm"])
+        self.assertEqual(by_name["C (2022).strm"], (["zh-cn", "zh-tw"], [], "failed"))
 
         # 4) 再跑一遍快照幂等：下载历史不变、状态不重复变化
         engine._snapshot_media(items)

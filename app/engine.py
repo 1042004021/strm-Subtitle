@@ -19,15 +19,18 @@ from .models import (
     EmbyError,
     MediaItem,
     ProviderAuthError,
+    ProviderFrozenError,
     QuotaExceededError,
     RunStats,
     SubtitleCandidate,
     SubtitleProviderError,
 )
 from .naming import (
+    CHINESE_TARGET_LANGUAGES,
     detect_sidecar_subtitles,
-    existing_tokens_satisfy,
     find_sidecar_file_for_language,
+    is_chinese_target,
+    missing_target_languages,
     parse_media_filename,
     subtitle_output_path,
 )
@@ -81,6 +84,7 @@ class SyncEngine:
         self._pending_refresh = 0
         if self.status is not None:
             self.status.begin_run([p.name for p in self.providers])
+        self._disable_frozen_providers(stats)
         cfg = self.config
         self.logger.info(
             "开始同步%s: 字幕源=%s，目标语言=%s，媒体目录=%s，Emby=%s",
@@ -261,13 +265,11 @@ class SyncEngine:
         side_langs, side_unlabeled = detect_sidecar_subtitles(item.path, self._list_dir(dirname))
         existing = set(item.emby_existing) | side_langs
         unlabeled = bool(item.emby_unlabeled or side_unlabeled)
-        missing: list[str] = []
-        for lang in cfg.subtitle_langs:
-            if existing_tokens_satisfy(lang, existing):
-                continue
-            if unlabeled and not cfg.ignore_unlabeled_subtitles:
-                continue
-            missing.append(lang)
+        if unlabeled and not cfg.ignore_unlabeled_subtitles:
+            missing: list[str] = []
+        else:
+            # 简/繁/粤中文目标互为替代：已有任意一种中文字幕即视为中文已满足
+            missing = missing_target_languages(cfg.subtitle_langs, existing)
         return existing, unlabeled, missing
 
     def _snapshot_media(self, items: list[MediaItem]) -> None:
@@ -327,6 +329,7 @@ class SyncEngine:
         self._disabled.clear()
         self._dir_cache.clear()
         self._pending_refresh = 0
+        self._disable_frozen_providers(stats)
         self._process_item(item, stats, ignore_retry=force)
         self._refresh_emby(stats)
         stats.duration_s = time.monotonic() - started
@@ -355,6 +358,18 @@ class SyncEngine:
     def _all_disabled(self) -> bool:
         return bool(self.providers) and all(p.name in self._disabled for p in self.providers)
 
+    def _disable_frozen_providers(self, stats: RunStats) -> None:
+        """本轮开始前先跳过处于冻结期（如伪射手连续失败 24h 冷却）的字幕源。"""
+        for provider in self.providers:
+            if provider.name in self._disabled:
+                continue
+            try:
+                reason = provider.freeze_reason()
+            except Exception:
+                reason = None
+            if reason:
+                self._disable_provider(provider.name, ProviderFrozenError(str(reason)), stats, auth=False)
+
     def _disable_provider(self, name: str, error: Exception, stats: RunStats, *, auth: bool) -> None:
         if name in self._disabled:
             return
@@ -370,9 +385,12 @@ class SyncEngine:
     # ------------------------------------------------------------------
     def _dry_run_item(self, item: MediaItem, missing: list[str], stats: RunStats) -> None:
         simulated = 0
+        chinese_found = False
         for lang in missing:
             if simulated >= self.config.max_subs_per_item or self._all_disabled():
                 break
+            if is_chinese_target(lang) and chinese_found:
+                continue
             found: Optional[SubtitleCandidate] = None
             found_provider: Optional[SubtitleProvider] = None
             for provider in self.providers:
@@ -380,6 +398,9 @@ class SyncEngine:
                     continue
                 try:
                     candidates = provider.search(item, lang)
+                except ProviderFrozenError as e:
+                    self._disable_provider(provider.name, e, stats, auth=False)
+                    continue
                 except QuotaExceededError as e:
                     self._disable_provider(provider.name, e, stats, auth=False)
                     continue
@@ -389,6 +410,10 @@ class SyncEngine:
                 except SubtitleProviderError as e:
                     stats.failed += 1
                     self.logger.warning("字幕源 %s 搜索失败 [%s] %s: %s", provider.name, lang, item.label, e)
+                    frozen = provider.freeze_reason()
+                    if frozen:
+                        self._disable_provider(provider.name, ProviderFrozenError(str(frozen)), stats, auth=False)
+                        break
                     continue
                 if candidates:
                     found = candidates[0]
@@ -397,6 +422,8 @@ class SyncEngine:
             if found is not None and found_provider is not None:
                 stats.would_download += 1
                 simulated += 1
+                if is_chinese_target(lang):
+                    chinese_found = True
                 self.logger.info(
                     "[DRY-RUN] 缺失 [%s] %s -> 可下载: %s（%s，格式 %s，评分 %.1f）",
                     lang, item.label, (found.title or found.release or found.candidate_id)[:80],
@@ -451,6 +478,10 @@ class SyncEngine:
                     continue
                 try:
                     candidates = provider.search(item, lang)
+                except ProviderFrozenError as e:
+                    self._disable_provider(provider.name, e, stats, auth=False)
+                    disabled_hit.update(remaining)
+                    break
                 except QuotaExceededError as e:
                     self._disable_provider(provider.name, e, stats, auth=False)
                     disabled_hit.update(remaining)
@@ -463,6 +494,12 @@ class SyncEngine:
                     errored[lang].add(provider.name)
                     last_error[lang] = str(e) or provider.name
                     self.logger.warning("字幕源 %s 搜索失败 [%s] %s: %s", provider.name, lang, item.label, e)
+                    frozen = provider.freeze_reason()
+                    if frozen:
+                        # 本次失败触发熔断：本轮立即停用该源，不再尝试后续语言/条目
+                        self._disable_provider(provider.name, ProviderFrozenError(str(frozen)), stats, auth=False)
+                        disabled_hit.update(remaining)
+                        break
                     continue
                 if not candidates:
                     clean_no_result[lang].add(provider.name)
@@ -473,6 +510,10 @@ class SyncEngine:
                     try:
                         downloaded = provider.download(cand)
                         out_path = self._save_subtitle(item, lang, downloaded, cand)
+                    except ProviderFrozenError as e:
+                        self._disable_provider(provider.name, e, stats, auth=False)
+                        disabled_hit.update(remaining)
+                        break
                     except QuotaExceededError as e:
                         self._disable_provider(provider.name, e, stats, auth=False)
                         disabled_hit.update(remaining)
@@ -488,6 +529,11 @@ class SyncEngine:
                             "字幕源 %s 下载候选失败 [%s] %s（%s）: %s",
                             provider.name, lang, item.label, (cand.title or cand.candidate_id)[:80], e,
                         )
+                        frozen = provider.freeze_reason()
+                        if frozen:
+                            self._disable_provider(provider.name, ProviderFrozenError(str(frozen)), stats, auth=False)
+                            disabled_hit.update(remaining)
+                            break
                         continue
                     except OSError as e:
                         errored[lang].add(provider.name)
@@ -519,6 +565,11 @@ class SyncEngine:
                     self._pending_refresh += 1
                     self._refresh_emby_batch()
                     remaining.remove(lang)
+                    if is_chinese_target(lang):
+                        # 简/繁/粤互为替代：已拿到一种中文字幕，剩余中文变体一并视为满足
+                        for alt in CHINESE_TARGET_LANGUAGES:
+                            if alt in remaining:
+                                remaining.remove(alt)
                     succeeded = True
                     break
                 if provider.name in self._disabled:

@@ -161,10 +161,10 @@ def retry_item(cfg: Config, logger: logging.Logger, media_path: str) -> dict[str
     state: Optional[State] = None
     try:
         http = HttpClient(user_agent=USER_AGENT)
-        providers = create_providers(cfg, http, logger)
+        state = State(cfg.db_path).init()
+        providers = create_providers(cfg, http, logger, state=state)
         if not providers:
             return {"ok": False, "message": "没有可用的字幕源（请检查 SUBTITLE_PROVIDERS / ASSRT_TOKEN）"}
-        state = State(cfg.db_path).init()
         item = _load_item(state, cfg, media_path)
         if item is None:
             return {"ok": False, "message": "媒体条目不存在（请先完成一次媒体库同步）"}
@@ -178,7 +178,7 @@ def retry_item(cfg: Config, logger: logging.Logger, media_path: str) -> dict[str
         elif stats.no_result:
             outcome, ok, msg = "no_result", True, "重试完成：仍未找到匹配字幕"
         elif stats.deferred:
-            outcome, ok, msg = "deferred", False, "字幕源暂不可用（配额或认证受限），已延后"
+            outcome, ok, msg = "deferred", False, "字幕源暂不可用（配额/认证受限或已冻结），已延后"
         else:
             outcome, ok, msg = "failed", False, "重试失败，请查看失败记录中的错误信息"
         return {
@@ -207,10 +207,10 @@ def search_item(
         except ValueError as e:
             return {"ok": False, "message": f"语言代码无效: {e}"}
         http = HttpClient(user_agent=USER_AGENT)
-        providers = create_providers(cfg, http, logger)
+        state = State(cfg.db_path).init()
+        providers = create_providers(cfg, http, logger, state=state)
         if not providers:
             return {"ok": False, "message": "没有可用的字幕源"}
-        state = State(cfg.db_path).init()
         item = _load_item(state, cfg, media_path)
         if item is None:
             return {"ok": False, "message": "媒体条目不存在（请先完成一次媒体库同步）"}
@@ -268,11 +268,11 @@ def download_candidate(
         except ValueError as e:
             return {"ok": False, "message": f"语言代码无效: {e}"}
         http = HttpClient(user_agent=USER_AGENT)
-        providers = create_providers(cfg, http, logger)
+        state = State(cfg.db_path).init()
+        providers = create_providers(cfg, http, logger, state=state)
         provider = next((p for p in providers if p.name == provider_name), None)
         if provider is None:
             return {"ok": False, "message": f"字幕源 {provider_name!r} 未启用或不可用"}
-        state = State(cfg.db_path).init()
         item = _load_item(state, cfg, media_path)
         if item is None:
             return {"ok": False, "message": "媒体条目不存在（请先完成一次媒体库同步）"}
