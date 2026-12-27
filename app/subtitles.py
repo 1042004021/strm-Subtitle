@@ -90,10 +90,12 @@ def _cjk_score(text: str) -> int:
 def _decode_to_utf8(data: bytes) -> str:
     """把字幕字节解码为字符串（优先 UTF-8，其次 UTF-16，再猜 GB18030 / Big5）。"""
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        # 个别迅雷字幕是 UTF-16 BOM 但末尾多/少一个字节（长度为奇数），先对齐再解码
+        body = data if len(data) % 2 == 0 else data[:-1]
         try:
-            return data.decode("utf-16")
+            return body.decode("utf-16")
         except UnicodeDecodeError:
-            pass
+            return body.decode("utf-16", errors="replace")
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:

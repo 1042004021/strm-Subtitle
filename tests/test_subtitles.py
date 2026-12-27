@@ -34,6 +34,18 @@ class TestPrepareSubtitle(unittest.TestCase):
         out = prepare_subtitle(raw, "srt")
         self.assertIn("时代华纳电影公司".encode("utf-8"), out)
 
+    def test_srt_utf16_bom(self):
+        text = make_srt(["你好世界"]).decode("utf-8")
+        samples = [
+            text.encode("utf-16"),                           # LE + BOM
+            b"\xfe\xff" + text.encode("utf-16-be"),         # BE + BOM
+            b"\xff\xfe" + text.encode("utf-16-le") + b"\x00",  # 奇数长度（末尾多一个字节）
+        ]
+        for raw in samples:
+            with self.subTest(head=raw[:2], length=len(raw)):
+                out = prepare_subtitle(raw, "srt")
+                self.assertIn("你好世界".encode("utf-8"), out)
+
     def test_gzip_wrapped(self):
         raw = gzip.compress(make_srt(["压缩字幕"]))
         out = prepare_subtitle(raw, "srt")
