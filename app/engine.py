@@ -5,7 +5,10 @@ import logging
 import os
 import tempfile
 import time
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
+
+if TYPE_CHECKING:  # 避免运行时循环依赖（web 仅作为可选状态对象）
+    from .web import LiveStatus
 
 from . import scanner
 from .config import Config
@@ -21,7 +24,13 @@ from .models import (
     SubtitleCandidate,
     SubtitleProviderError,
 )
-from .naming import detect_sidecar_subtitles, existing_tokens_satisfy, parse_media_filename, subtitle_output_path
+from .naming import (
+    detect_sidecar_subtitles,
+    existing_tokens_satisfy,
+    find_sidecar_file_for_language,
+    parse_media_filename,
+    subtitle_output_path,
+)
 from .providers.base import SubtitleProvider
 from .state import State
 from .subtitles import prepare_subtitle, resolve_ext
@@ -40,6 +49,7 @@ class SyncEngine:
         logger: logging.Logger,
         *,
         now_fn: Callable[[], float] = time.time,
+        status: Optional["LiveStatus"] = None,
     ):
         self.config = config
         self.providers = providers
@@ -47,17 +57,30 @@ class SyncEngine:
         self.state = state
         self.logger = logger
         self._now = now_fn
+        self.status = status
         self._disabled: set[str] = set()
         self._dir_cache: dict[str, list[str]] = {}
         self._pending_refresh = 0  # 上次刷新 Emby 之后新增的字幕数
 
     # ------------------------------------------------------------------
+    def _finalize_run(self, stats: RunStats, started_wall: float) -> None:
+        if self.status is not None:
+            self.status.finish_run(stats)
+        if self.state is not None:
+            try:
+                self.state.record_run(started_wall, time.time(), stats)
+            except Exception as e:  # 汇总记录失败不影响同步结果
+                self.logger.warning("记录同步汇总失败: %s", e)
+
     def run(self) -> RunStats:
         started = time.monotonic()
+        started_wall = time.time()
         stats = RunStats()
         self._disabled.clear()
         self._dir_cache.clear()
         self._pending_refresh = 0
+        if self.status is not None:
+            self.status.begin_run([p.name for p in self.providers])
         cfg = self.config
         self.logger.info(
             "开始同步%s: 字幕源=%s，目标语言=%s，媒体目录=%s，Emby=%s",
@@ -69,9 +92,15 @@ class SyncEngine:
         )
         items = self._discover(stats)
         stats.scanned_items = len(items)
+        if self.status is not None:
+            self.status.set_total(len(items))
+        if items and self.state is not None and not cfg.dry_run:
+            self._snapshot_media(items)
         if not items:
             self.logger.warning("没有找到可处理的媒体文件")
+            self._refresh_emby(stats)
             stats.duration_s = time.monotonic() - started
+            self._finalize_run(stats, started_wall)
             return stats
         self.logger.info("共 %d 个媒体文件待检查", len(items))
 
@@ -85,11 +114,16 @@ class SyncEngine:
                 if not all_disabled_logged:
                     self.logger.warning("所有字幕源均不可用，本轮剩余 %d 个条目留待下次运行", remaining)
                     all_disabled_logged = True
+                if self.status is not None:
+                    self.status.progress(len(items), stats, "")
                 break
             self._process_item(item, stats)
+            if self.status is not None:
+                self.status.progress(idx, stats, item.path)
 
         self._refresh_emby(stats)
         stats.duration_s = time.monotonic() - started
+        self._finalize_run(stats, started_wall)
         return stats
 
     # ------------------------------------------------------------------
@@ -220,18 +254,13 @@ class SyncEngine:
                 self._dir_cache[dirname] = []
         return self._dir_cache[dirname]
 
-    def _process_item(self, item: MediaItem, stats: RunStats) -> None:
+    def _analyze_item(self, item: MediaItem) -> tuple[set[str], bool, list[str]]:
+        """返回 (已有字幕语言 token 集合, 是否有无语言标记字幕, 仍缺失的目标语言列表)。"""
         cfg = self.config
-        if not item.title or (item.kind == "episode" and (item.season is None or item.episode is None)):
-            stats.skipped_invalid += 1
-            self.logger.debug("媒体元数据不完整，跳过: %s", item.path)
-            return
-
         dirname = os.path.dirname(item.path) or "."
         side_langs, side_unlabeled = detect_sidecar_subtitles(item.path, self._list_dir(dirname))
         existing = set(item.emby_existing) | side_langs
         unlabeled = bool(item.emby_unlabeled or side_unlabeled)
-
         missing: list[str] = []
         for lang in cfg.subtitle_langs:
             if existing_tokens_satisfy(lang, existing):
@@ -239,6 +268,78 @@ class SyncEngine:
             if unlabeled and not cfg.ignore_unlabeled_subtitles:
                 continue
             missing.append(lang)
+        return existing, unlabeled, missing
+
+    def _snapshot_media(self, items: list[MediaItem]) -> None:
+        """把本次发现的媒体库及各条目缺失语言写入 media 表（Web 面板的“媒体库”视图）。"""
+        if self.state is None:
+            return
+        now = time.time()
+        scan_id = int(now * 1000)
+        rows: list[dict] = []
+        stale_keys: set[tuple[str, str]] = set()
+        try:
+            stale_keys = self.state.list_attempt_keys_non_downloaded()
+        except Exception:
+            stale_keys = set()
+        fulfilled: dict[tuple[str, str], Optional[str]] = {}
+        for item in items:
+            if not item.title or (item.kind == "episode" and (item.season is None or item.episode is None)):
+                continue
+            existing, unlabeled, missing = self._analyze_item(item)
+            rows.append({
+                "path": item.path,
+                "kind": item.kind,
+                "title": item.title,
+                "original_title": item.original_title,
+                "year": item.year,
+                "season": item.season,
+                "episode": item.episode,
+                "duration_ms": item.duration_ms,
+                "emby_id": item.emby_id,
+                "meta_source": item.meta_source,
+                "existing_langs": ",".join(sorted(existing)),
+                "missing_langs": ",".join(missing),
+                "unlabeled": unlabeled,
+            })
+            if stale_keys:
+                # 校对：旧版本/其它工具已写入字幕但旧记录仍是 no_result/failed 的，更新为 downloaded
+                satisfied = [lang for lang in self.config.subtitle_langs if lang not in missing]
+                hits = [lang for lang in satisfied if (item.path, lang) in stale_keys]
+                if hits:
+                    dir_entries = self._list_dir(os.path.dirname(item.path) or ".")
+                    for lang in hits:
+                        fulfilled[(item.path, lang)] = find_sidecar_file_for_language(item.path, dir_entries, lang)
+        try:
+            self.state.replace_media_snapshot(rows, scan_id, now)
+            self.logger.info("媒体库快照已更新: %d 个条目（其中 %d 个存在缺失字幕）", len(rows), sum(1 for r in rows if r["missing_langs"]))
+            if fulfilled:
+                n = self.state.reconcile_attempts(fulfilled)
+                if n:
+                    self.logger.info("字幕状态校对：%d 条旧的无结果/失败记录现已存在对应字幕，已更新为已下载", n)
+        except Exception as e:
+            self.logger.warning("更新媒体库快照失败: %s", e)
+
+    def run_single(self, item: MediaItem, *, force: bool = True) -> RunStats:
+        """手动重试单个媒体条目（只处理该条目，不受重试等待期限制）。"""
+        started = time.monotonic()
+        stats = RunStats(scanned_items=1)
+        self._disabled.clear()
+        self._dir_cache.clear()
+        self._pending_refresh = 0
+        self._process_item(item, stats, ignore_retry=force)
+        self._refresh_emby(stats)
+        stats.duration_s = time.monotonic() - started
+        return stats
+
+    def _process_item(self, item: MediaItem, stats: RunStats, *, ignore_retry: bool = False) -> None:
+        cfg = self.config
+        if not item.title or (item.kind == "episode" and (item.season is None or item.episode is None)):
+            stats.skipped_invalid += 1
+            self.logger.debug("媒体元数据不完整，跳过: %s", item.path)
+            return
+
+        existing, unlabeled, missing = self._analyze_item(item)
         if not missing:
             stats.skipped_existing += 1
             self.logger.debug("已有字幕，跳过: %s（已有语言: %s）", item.path, ",".join(sorted(existing)) or "无标记")
@@ -249,7 +350,7 @@ class SyncEngine:
             self._dry_run_item(item, missing, stats)
             return
 
-        self._process_missing(item, missing, stats)
+        self._process_missing(item, missing, stats, ignore_retry=ignore_retry)
 
     def _all_disabled(self) -> bool:
         return bool(self.providers) and all(p.name in self._disabled for p in self.providers)
@@ -259,6 +360,8 @@ class SyncEngine:
             return
         self._disabled.add(name)
         stats.provider_errors += 1
+        if self.status is not None:
+            self.status.disable_provider(name, str(error))
         if auth:
             self.logger.error("字幕源 %s 已停用（本轮不再使用）：%s", name, error)
         else:
@@ -306,16 +409,17 @@ class SyncEngine:
     def _any_provider_disabled(self) -> bool:
         return any(p.name in self._disabled for p in self.providers)
 
-    def _process_missing(self, item: MediaItem, missing: list[str], stats: RunStats) -> None:
+    def _process_missing(self, item: MediaItem, missing: list[str], stats: RunStats, *, ignore_retry: bool = False) -> None:
         """按“字幕源优先”顺序补字幕：先用主源（如迅雷）尝试所有缺失语言，再用备用源兜底。
 
         这样当主源就能补到繁体/简体时，不会因为第一种语言缺失而提前消耗备用源（伪射手）的限速配额。
+        ignore_retry=True（手动重试）时忽略重试等待期，强制重新搜索。
         """
         cfg = self.config
         now = self._now()
         pending: list[str] = []
         for lang in missing:
-            if self.state is not None and not self.state.should_attempt(
+            if not ignore_retry and self.state is not None and not self.state.should_attempt(
                 item.path, lang, now,
                 no_result_age_s=cfg.retry_no_result_hours * 3600.0,
                 failed_age_s=cfg.retry_failed_minutes * 60.0,

@@ -22,7 +22,7 @@ class TestConfig(unittest.TestCase):
     def test_defaults(self):
         cfg = Config.from_env({})
         self.assertEqual(cfg.subtitle_langs, ["zh-cn", "zh-tw"])
-        self.assertEqual(cfg.subtitle_providers, ["xunlei", "assrt"])
+        self.assertEqual(cfg.subtitle_providers, ["xunlei"])
         self.assertEqual(cfg.usable_provider_names(), ["xunlei"])
         self.assertEqual(cfg.max_subs_per_item, 1)
         self.assertEqual(cfg.retry_no_result_hours, 24.0)
@@ -35,6 +35,13 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(cfg.emby_refresh)
         self.assertEqual(cfg.emby_refresh_batch, 100)
         self.assertTrue(cfg.skip_sample_files)
+        self.assertTrue(cfg.web_enabled)
+        self.assertEqual(cfg.web_host, "0.0.0.0")
+        self.assertEqual(cfg.web_port, 8090)
+        self.assertEqual(cfg.web_username, "admin")
+        self.assertEqual(cfg.web_password, "")
+        self.assertTrue(cfg.watch_enabled)
+        self.assertEqual(cfg.watch_interval_seconds, 15)
         self.assertFalse(cfg.dry_run)
         self.assertFalse(cfg.ignore_unlabeled_subtitles)
 
@@ -113,6 +120,8 @@ class TestConfig(unittest.TestCase):
         for key, val in (
             ("MAX_SUBS_PER_ITEM", "0"), ("MAX_SUBS_PER_ITEM", "11"),
             ("EMBY_REFRESH_BATCH", "-1"), ("EMBY_REFRESH_BATCH", "10001"),
+            ("WEB_PORT", "0"), ("WEB_PORT", "65536"),
+            ("WATCH_INTERVAL_SECONDS", "1"), ("WATCH_INTERVAL_SECONDS", "3601"),
             ("RETRY_NO_RESULT_HOURS", "-1"), ("RETRY_FAILED_MINUTES", "-1"),
             ("SUBTITLE_DURATION_TOLERANCE", "0.9"), ("SUBTITLE_DURATION_TOLERANCE", "-0.1"),
             ("ASSRT_REQUESTS_PER_MINUTE", "0"), ("ASSRT_REQUESTS_PER_MINUTE", "61"),

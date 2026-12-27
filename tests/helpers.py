@@ -75,6 +75,9 @@ class FakeHttpServer:
         return f"http://{host}:{port}"
 
     def stop(self) -> None:
+        if getattr(self, "_stopped", False):
+            return
+        self._stopped = True
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=3)

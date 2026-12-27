@@ -9,6 +9,9 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       DB_PATH: /data/state.db
+    ports:
+      # Web 可视化控制台（宿主机端口:容器内端口，跟随 WEB_PORT）
+      - "${WEB_PORT:-8090}:${WEB_PORT:-8090}"
     volumes:
       # SQLite 状态/历史数据库（命名卷，自动使用镜像内 app 用户权限）
       - emby-subtitle-data:/data

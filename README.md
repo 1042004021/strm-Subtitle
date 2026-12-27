@@ -1,10 +1,10 @@
-# Emby 字幕补全工具（Docker）
+# Emby 字幕补全工具（Docker · Web 控制台）
 
-自动获取 Emby 媒体库（或直接扫描媒体目录），找出**缺失中文字幕**的电影 / 剧集，从**迅雷字幕**和**伪射手（Assrt）**搜索并下载字幕，写入视频 / `.strm` 文件同目录并通知 Emby 刷新。
+自动同步 Emby 媒体库（或直接扫描本地目录），找出**缺失中文字幕**的电影 / 剧集，从**迅雷字幕**和**伪射手（Assrt）**搜索并下载字幕，写入视频 / `.strm` 同目录并通知 Emby 刷新。支持**新片入库自动监听**、**主 / 备用字幕源**、**Web 控制台全部配置**、**媒体库海报卡片墙**、**单条重试 / 手动搜索下载 / 手动上传录入**。
 
-- 原生支持 **`.strm`** 文件：字幕直接以同名外挂字幕（如 `Movie.zh-CN.srt`）写在 `.strm` 旁边，Emby 即可识别
-- 零第三方 Python 依赖（只用标准库），镜像基于 `python:3.12-slim-bookworm`
-- 单容器：常驻定时同步 / 一次性运行 / 只检查不下载（DRY-RUN）/ 配置自检
+- **所有配置都在 Web 页面「设置」里改**：保存到数据库 `settings` 表，立即生效并触发同步，无需改环境变量或重启容器
+- 原生支持 **`.strm`**：字幕写在 `.strm` 同目录同名（如 `Movie.zh-CN.srt`），不解析远程视频地址
+- 零第三方 Python 依赖（仅标准库），镜像基于 `python:3.12-slim-bookworm`
 
 ---
 
@@ -12,312 +12,279 @@
 
 | 功能 | 说明 |
 | --- | --- |
-| Emby 媒体库 | 通过 Emby API 获取媒体库、电影、剧集、已有字幕流（`MediaStreams`）、年份、时长（`RunTimeTicks`） |
-| 本地 / `.strm` 扫描 | 递归扫描视频与 `.strm` 文件；不配置 Emby 也能用（根据文件名解析片名/年份/季集） |
-| 缺字幕判定 | 综合 Emby 字幕流（内嵌 + 外挂）和同目录同名外挂字幕文件，按 `SUBTITLE_LANGS` 优先级判断缺失 |
-| 迅雷字幕 | 免账号；按文件名 / 片名 + SxxExx 检索，适合 `.strm`；语言、年份、集数、时长过滤 |
-| 伪射手（Assrt） | 配置 Token 后启用；支持单文件直链与整包（ZIP / RAR / 7z）下载，按目标语言 + 集数自动挑选包内字幕 |
-| 多源回退 | 按 `SUBTITLE_PROVIDERS` 顺序尝试；前一个源无结果、下载失败或配额受限时自动尝试下一个 |
-| 编码转换 | 下载的字幕统一转成 UTF-8（自动识别 GBK / Big5 / UTF-16 等），校验内容合法性后再落盘 |
-| 状态与重试 | SQLite 记录下载与尝试历史；“无结果”和“失败”分别按不同间隔重试，避免反复请求 |
-| Emby 刷新 | 有新字幕写入后调用 `POST /Library/Refresh`，让 Emby 发现新外挂字幕 |
-| 安全写入 | 先写临时文件再原子替换；已存在同目标字幕不覆盖 |
-| 运维友好 | `--check` 自检、`--dry-run` 预览、`--once` 单轮、`--verbose` 调试日志、常驻定时循环 |
+| Web 控制台 | 概览 / 媒体库 / 设置 三页：实时进度、下载列表、缺失失败列表、海报卡片墙、全部配置可改、连接测试、访问密码 |
+| 页面化配置 | Emby、媒体目录、字幕源、主/备用源、Token、语言规则、重试间隔、新片监听等全部在页面编辑并持久化到 SQLite；保存立即生效 |
+| 主 / 备用字幕源 | 主字幕源（迅雷或伪射手）先尝试所有缺失语言，无结果/失败/受限时再用备用字幕源兜底；每个源可配置接口地址/Token/频率并“测试连接” |
+| 新片入库自动监听 | 轮询 `MEDIA_PATHS` 下的媒体文件集合变化，新增 `.strm`/视频后自动触发同步（自己写入的字幕不会误触发）；默认每 15 秒检查，可页面开关/调间隔 |
+| Emby / LiMe 兼容 | 读取 Emby 媒体库、已有字幕流、年份与时长；兼容 LiMe 等不返回本地路径的服务器（自动回退本地扫描 + 保留刷新） |
+| 迅雷字幕 | 免账号；按文件名/片名 + SxxExx 检索；语言、年份、集数、时长过滤 + 标题词元校验（防串集/错配） |
+| 伪射手 Assrt | Token 认证；单文件直链 / 整包（ZIP/RAR/7z）下载；按目标语言 + 集数自动挑选包内字幕；内置限速 |
+| 字幕状态机 | SQLite 记录媒体库快照、每个媒体+语言的下载/无结果/失败状态、下载历史、每轮汇总；按无结果/失败不同间隔重试 |
+| `.strm` 支持 | 扫描普通视频与 `.strm` 一视同仁，字幕写在 `.strm` 旁边；Emby 刷新后即可识别 |
+| 编码与安全 | 下载/上传字幕统一转 UTF-8（UTF-8/UTF-16/GBK/Big5 等自动识别）并校验合法性；原子写入；引擎自动下载不覆盖已有目标字幕 |
+| 媒体库卡片墙 | 海报卡片网格（自动读取本地 `poster.jpg/folder.jpg/cover.*`，无海报显示渐变占位卡），按缺失语言/类型搜索并直接重试、手动搜索下载、上传字幕 |
+| 运维友好 | `--check` 自检、`--once`、`--dry-run`、`--verbose`、常驻定时循环、定时全量同步兜底、可选 Basic Auth |
 
 ---
 
 ## 工作流程
 
 ```
-              ┌──────────────────────────────────────────────┐
-              │ 配置（.env）：Emby / 媒体目录 / 目标语言 / 源 │
-              └──────────────────────┬───────────────────────┘
+        Web 控制台「设置」页 ──保存──▶ settings 表（立即生效）──▶ 触发立即同步 / 重启新片监听
+                                            │
+  启动引导（仅 DB_PATH / WEB_PORT 等）     ▼
+        ┌────────────────────────────────────────────────────────────────┐
+        │ 常驻守护：                                                      │
+        │  · 新片入库监听（每 15s 对比 MEDIA_PATHS 媒体文件集合）──┐      │
+        │  · 定时全量同步（SCAN_INTERVAL_MINUTES，默认 720 分钟）  ├─▶ 触发一轮同步
+        │  · 页面「同步媒体库」/「保存设置」/「重试」──────────────┘      │
+        └────────────────────────────────────────────────────────────────┘
                                      ▼
-        ┌──────────────────────────────────────────────────────┐
-        │ 1. 发现媒体                                          │
-        │    · 扫描 MEDIA_PATHS 下的视频 + .strm               │
-        │    · Emby API 获取电影/剧集元数据与已有字幕流         │
-        │    · EMBY_PATH_MAPPING 映射路径，按路径合并两者       │
-        └──────────────────────┬───────────────────────────────┘
-                               ▼
-        ┌──────────────────────────────────────────────────────┐
-        │ 2. 判断缺失                                           │
-        │    已有语言 = Emby 字幕流语言 ∪ 同目录外挂字幕语言     │
-        │    对 SUBTITLE_LANGS 中每个目标语言检查是否已有        │
-        └──────────────────────┬───────────────────────────────┘
-                               ▼  缺失（受 MAX_SUBS_PER_ITEM / 重试窗口限制）
-        ┌──────────────────────────────────────────────────────┐
-        │ 3. 按 SUBTITLE_PROVIDERS 顺序搜索                     │
-        │    ① xunlei：按文件名/片名检索 → 过滤 → 下载 CDN 字幕  │
-        │    ② assrt ：Bearer Token 搜索 → detail → 直链/整包    │
-        │    失败/无结果/配额受限 → 尝试下一个源                 │
-        └──────────────────────┬───────────────────────────────┘
-                               ▼
-        ┌──────────────────────────────────────────────────────┐
-        │ 4. 保存与收尾                                         │
-        │    解码转 UTF-8 → 校验 srt/ass/... → 原子写入          │
-        │    `<视频或 .strm 同名>.<语言标签>.<扩展名>`           │
-        │    记录 SQLite → 全部结束后通知 Emby 刷新媒体库        │
-        └──────────────────────────────────────────────────────┘
+   1. 发现媒体：扫描 MEDIA_PATHS（视频 + .strm）＋ Emby API 元数据/字幕流（路径映射合并）
+        └ 写入媒体库快照 media 表（已有语言 existing_langs / 缺失 missing_langs）
+   2. 判断缺失：已有语言 = Emby 字幕流 ∪ 同目录同名字幕文件；对比目标语言
+   3. 补齐字幕：按主字幕源 → 备用字幕源顺序；主源先覆盖所有缺失语言，再备用源兜底
+        └ 迅雷 / 伪射手过滤校验 → 下载 → 转 UTF-8 + 合法性校验 → 原子写入
+            `<媒体同名>.<语言标签>.<扩展名>`（.strm 就写在 .strm 旁边）
+   4. 更新状态：attempts / downloads / media 快照更新；每 100 条或轮末通知 Emby 刷新
 ```
 
 ---
 
 ## 快速开始
 
-### 1. 准备
+### 1. 启动容器
 
-- 安装 Docker 与 Docker Compose v2
-- **媒体目录**：宿主机上存放视频 / `.strm` 的目录（程序需要**读写**权限，用于写字幕文件）
-- 可选 **Emby**：后台 → 高级 → 安全 → **API Key**（管理员）
-- 可选 **伪射手 Token**：在 [assrt.net](https://assrt.net) 注册并登录 → 用户面板（`https://assrt.net/usercp.php`）→ 查看 **API Token**（32 位）。不配置也能只用迅雷字幕
-
-### 2. 配置
+只需要准备**启动引导变量**（其余所有配置都在 Web 页面里填）：
 
 ```bash
 cp .env.example .env
-vim .env
-```
-
-最小可用配置（只用迅雷 + 本地扫描）：
-
-```dotenv
-MEDIA_ROOT=/你的/媒体目录          # 宿主机目录，compose 会挂到容器内 /mnt/media
-MEDIA_PATHS=/mnt/media             # 容器内扫描路径
-SUBTITLE_LANGS=zh-cn,zh-tw
-SUBTITLE_PROVIDERS=xunlei,assrt
-ASSRT_TOKEN=                       # 可留空；填写后伪射手作为第二字幕源
-```
-
-接入 Emby（可以映射 Emby 路径并在 `.strm` 旁写字幕）：
-
-```dotenv
-EMBY_URL=http://192.168.1.10:8096  # 或同网络容器名 / host.docker.internal
-EMBY_API_KEY=你的EmbyApiKey
-EMBY_PATH_MAPPING=/volume1/media=/mnt/media   # 仅当 Emby 中路径与容器内路径不一致时需要
-```
-
-> **重要**：程序会把字幕写到**容器内看到的媒体文件旁边**。如果 Emby 运行在另一个容器 / 另一台机器上，该目录必须是 Emby 也能看到的共享存储（同一宿主机挂载、NFS、SMB 等），否则 Emby 看不到新字幕文件。
-
-### 3. 启动
-
-```bash
+# .env 里仅需：TZ、MEDIA_ROOT（宿主机媒体目录）、WEB_PORT（默认 8090）
 docker compose up -d --build
-docker compose logs -f
 ```
 
-默认是**常驻模式**：启动后立即同步一轮，然后每 `SCAN_INTERVAL_MINUTES`（默认 720 分钟，即 12 小时）再同步一轮。
-
-### 4. 推荐的首次验证步骤
-
-```bash
-# ① 配置自检：检查 Emby 连接、媒体库、路径映射、字幕源、数据库
-docker compose run --rm emby-subtitle python -m app --check
-
-# ② 只检查不下载：列出哪些媒体缺字幕、能否搜到候选（不写任何文件/状态）
-docker compose run --rm emby-subtitle python -m app --once --dry-run
-
-# ③ 实际执行一轮（不等待定时）
-docker compose run --rm emby-subtitle python -m app --once
-
-# ④ 需要排错时输出 DEBUG 日志
-docker compose run --rm emby-subtitle python -m app --once --verbose
-```
-
-> 如果服务已在运行，也可以用 `docker exec emby-subtitle python -m app --once --dry-run` 等方式执行。
-
-### 不使用 docker-compose
+或者不使用 compose：
 
 ```bash
 docker build -t emby-subtitle:latest .
+
 docker run -d --name emby-subtitle --restart unless-stopped \
-  --env-file .env -e DB_PATH=/data/state.db \
+  -p 8090:8090 \
+  -e TZ=Asia/Shanghai -e DB_PATH=/data/state.db -e WEB_PORT=8090 \
   -v emby-subtitle-data:/data \
-  -v /你的/媒体目录:/mnt/media \
+  -v "/你的/strm或媒体目录:/strm:rw" \
   emby-subtitle:latest
+```
+
+> 媒体目录需要**可写**挂载到容器内（字幕写在 `.strm`/视频旁边）。挂载到哪个容器路径都行（例如 `/strm`），在页面「设置 → 媒体目录」里填相同的容器路径即可。
+
+### 2. 打开页面配置
+
+浏览器打开 **`http://<服务器IP>:8090`** → 进入 **「设置」** 页：
+
+| 设置区块 | 填什么 |
+| --- | --- |
+| Emby（可选） | Emby 地址、API Key、媒体库过滤、路径映射、是否刷新等；不配 Emby 也能仅本地扫描运行 |
+| 媒体目录与新片监听 | 媒体目录（容器内路径，如 `/strm`）；开启新片入库自动监听与间隔 |
+| 字幕源（主 / 备用） | 主字幕源选 `xunlei` 或 `assrt`；备用可选另一个或留空；伪射手 Token/API 地址/频率；迅雷接口地址 |
+| 字幕规则与同步 | 目标语言（如 `zh-cn,zh-tw`）、每媒体最多字幕数、重试间隔、时长容差、定时同步间隔等 |
+| 访问控制 | 可选设置控制台用户名/密码（HTTP Basic Auth） |
+
+点 **「保存设置并立即同步」** → 配置写入数据库并立即生效、自动触发一轮同步（新片监听也会按新目录自动重启）。首次保存前页面顶部会提示“尚未完成配置”，媒体库为空属于正常。
+
+每个源都有「测试」按钮（Emby / 迅雷 / 伪射手），用当前**已保存**配置检测连通性。
+
+### 3. 验证 / 常用命令
+
+```bash
+# 页面入口
+http://<服务器IP>:8090
+
+# 配置自检（会检查数据库里已保存的设置）
+docker exec emby-subtitle python -m app --check
+
+# 只搜不下载预览（一次性）
+docker compose run --rm emby-subtitle python -m app --once --dry-run
+
+# 手动再跑一轮（也可直接点页面右上角“同步媒体库”）
+docker compose run --rm emby-subtitle python -m app --once
+
+# 日志
+docker logs -f emby-subtitle
 ```
 
 ---
 
-## 配置说明（.env）
+## Web 可视化控制台
 
-### Emby 与媒体发现
+### 概览页
 
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `EMBY_URL` | 空 | Emby 地址，如 `http://192.168.1.10:8096`（容器内可用 `http://host.docker.internal:8096`） |
-| `EMBY_API_KEY` | 空 | Emby API Key（管理员后台 → 高级 → 安全） |
-| `EMBY_LIBRARIES` | 空 | 只处理指定媒体库，填名称或 ID，分号/换行分隔；留空处理全部影视库 |
-| `EMBY_PATH_MAPPING` | 空 | Emby 路径 → 容器内路径映射，分号分隔，最长前缀优先。例：`/volume1/media=/mnt/media`；也兼容 Windows 反斜杠路径：`D:\Media=/mnt/media` |
-| `EMBY_REFRESH` | `true` | 有新字幕写入后调用 `POST /Library/Refresh` |
-| `EMBY_REFRESH_BATCH` | `100` | 每新增多少条字幕就调用一次 Emby 刷新（`0` = 仅在每轮同步结束时刷新一次）；大库首次补字幕时便于媒体库逐步看到新字幕 |
-| `MEDIA_PATHS` | 空 | 容器内媒体目录（分号/换行分隔）。设置后会直接扫描视频与 `.strm`；留空则只用 Emby 返回的路径 |
-| `SKIP_SAMPLE_FILES` | `true` | 跳过文件名含 `sample` / `trailer` / `preview` 的文件，以及 `Extras`、`Featurettes`、`Trailers`、`Samples`、`花絮` 等目录 |
+- **当前状态 / 进度条**：扫描中或同步中的实时进度（已处理/总数）、当前条目、启动时间、运行时长；空闲/等待下一轮显示下次同步倒计时
+- **统计卡片**：累计下载、本轮下载 / 无结果 / 失败 / 待重试 / 已有跳过、扫描媒体数、当前轮耗时
+- **字幕源状态**：主/备用源是否可用、本轮是否被配额或 Token 问题停用
+- **配置摘要**：Emby、路径映射、新片监听、媒体目录、目标语言等（不包含任何 Token/Key/密码）
+- **历史轮次**：最近 12 轮汇总
+- **最近下载**：按时间倒序，可按关键词/语言/来源筛选分页
+- **缺失 / 失败记录**：无结果与失败列表（默认不含已下载），每行可「详情 / 重试」
+- 右上角 **「同步媒体库」**：立即触发一次重新扫描 + 补全（若正在同步则提示等待本轮结束）
 
-**Emby 与本地扫描的关系**
+### 媒体库页（海报卡片墙）
 
-- 设置了 `MEDIA_PATHS`：以本地扫描为准，逐个文件按路径合并 Emby 元数据（片名、年份、时长、已有字幕流）；Emby 中路径映射后存在、但不在扫描范围内的文件也会被补充处理。
-- 未设置 `MEDIA_PATHS`、只设置 Emby：处理 Emby 返回且容器内存在对应文件的条目；映射后不存在的文件会计入“本地缺失”并给出提示。
-- 两者都未设置：配置错误（退出码 2）。
-- 兼容性提示：部分兼容服务器（例如 **LiMe**）的 Emby API 不返回本地文件路径（`Path` 为空，`MediaSources` 只有 http 流地址）。程序检测到后会跳过 Emby 元数据、自动改用 `MEDIA_PATHS` 本地扫描（根据文件夹/文件名解析片名、年份、季集），并保留下载后的 `Library/Refresh` 刷新调用。这类服务器请务必配置 `MEDIA_PATHS`，且字幕依据同目录外挂文件判断（无法读取内置字幕流）。
+- 每次同步开始刷新**媒体库快照**（`media` 表）：已有语言、缺失目标语言、匹配状态、最近尝试时间
+- 卡片网格：2:3 海报区 + 标题/原名/年份/季集 + 缺失（橙色）/已有（绿色）语言标签 + 状态角标（已有字幕/未找到/失败/待搜）
+- **海报**：自动读取本地 `poster.jpg/png/webp`、`folder.*`、`cover.*`（剧集向上查找季目录/剧集根目录）；没有海报显示按类型配色的渐变占位卡；`/api/poster` 只允许读取媒体库快照内条目与 `MEDIA_PATHS` 目录内的图片
+- 默认只显示缺失字幕的媒体；可按关键词、类型、缺失语言筛选、分页
+- 点击卡片或「详情 / 手动」打开弹窗；行内「重试」忽略等待期立即重新搜索下载
+- 卡片上方显示当前生效的**媒体目录 / Emby 路径映射 / 处理媒体库 / `.strm` 说明**
 
-### 字幕规则
+### 条目弹窗（详情 + 手动操作）
 
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `SUBTITLE_LANGS` | `zh-cn,zh-tw` | 目标语言，按优先级排序。支持 `zh-cn`、`zh-tw`、`zh-ca`、`ze`、`en`、`ja`、`ko`、`pt-br` 等；别名如 `chs`/`zh-Hans` → `zh-cn`，`cht`/`zh-Hant`/`zh-HK` → `zh-tw` |
-| `SUBTITLE_PROVIDERS` | `xunlei,assrt` | 字幕源及顺序，可选 `xunlei`、`assrt`。`assrt` 在未设置 `ASSRT_TOKEN` 时自动跳过并告警 |
-| `MAX_SUBS_PER_ITEM` | `1` | 每个媒体每轮最多补几条字幕（1~10）。`1` = 只补优先级最高的缺失语言；设为 `2` 可在 `zh-cn`、`zh-tw` 都缺失时各下载一条 |
-| `IGNORE_UNLABELED_SUBTITLES` | `false` | `false`：没有语言标记的字幕（如 `Movie.srt`）也算“已有字幕”；`true`：忽略这类字幕，只认带语言标记的（如 `Movie.zh-CN.srt`）或 Emby 已识别的字幕流 |
-| `RETRY_NO_RESULT_HOURS` | `24` | 某个媒体 + 语言搜索无结果后，多少小时内不再重复搜索 |
-| `RETRY_FAILED_MINUTES` | `30` | 某个媒体 + 语言搜索/下载出错后，多少分钟内不再重试 |
-| `SUBTITLE_DURATION_TOLERANCE` | `0.15` | 当 Emby 提供了时长时，按相对误差过滤候选（默认 ±15%，且至少 ±90 秒），用于过滤花絮/预告/错配版本；`0` 关闭（范围 0~0.5） |
+- **实际存在的字幕文件**（实时读磁盘）、**尝试记录**（每个语言状态/次数/来源/错误）、**下载历史**
+- **自动重试**：忽略 24h/30min 重试等待期，立即重新搜索下载并刷新 Emby
+- **手动搜索并下载**：选语言；可选填**关键词**（别名/英文名等）。留空按当前媒体信息（片名/年份/季集）搜索；**填写关键词时把关键词当作独立片名搜索任意字幕**，不再被当前媒体的剧集/集数限制挡住，选中候选后下载保存为当前媒体的字幕文件（同名覆盖）
+- **手动录入**：选语言 + 上传本地 `srt/ass/ssa/vtt/sub`（≤20MB），自动转 UTF-8、校验合法性后保存为 `媒体同名.语言.扩展名`（同名覆盖），并刷新 Emby
 
-**语言标签与落盘文件名**
+### 设置页
 
-| 目标语言 | 文件名语言后缀 | 示例（媒体为 `Movie (2020).mkv` 或 `.strm`） |
-| --- | --- | --- |
-| `zh-cn` | `.zh-CN` | `Movie (2020).zh-CN.srt` |
-| `zh-tw` | `.zh-TW` | `Movie (2020).zh-TW.srt` |
-| `zh-ca` | `.zh-HK` | `Movie (2020).zh-HK.srt` |
-| `ze` | `.zh` | `Movie (2020).zh.srt` |
-| `en` / `ja` / `ko` | `.en` / `.ja` / `.ko` | `Movie (2020).en.srt` |
-| `pt-br` 等带地区代码 | `.pt-BR` | `Movie (2020).pt-BR.srt` |
-
-字幕扩展名保持下载到的实际格式：`srt`、`ass`、`ssa`、`vtt`、`sub`。Emby 官方文档中的外挂字幕命名规则（`zh-CN` / `zh-TW` / `zh-HK` 等）与此一致。
-
-**“已有字幕”如何判定**
-
-1. **Emby `MediaStreams`** 中所有 `Type=Subtitle` 的流（内嵌 + 外挂）语言，归一化为 `zh-cn` / `zh-tw` / `en` 等；
-2. **媒体同目录下同名前缀的字幕文件**（`.srt .ass .ssa .vtt .sub`）：
-   - `Movie.zh-CN.srt`、`Movie.zh-Hans.ass`、`Movie.chs.srt`、`Movie.cht.vtt`、`Movie.en.forced.srt`、`Movie.zh-CN.2.srt` 等带语言标记的会被识别；
-   - `Movie.srt` / `Movie.forced.srt` 等无语言标记的被视为“语言未知的字幕”；
-3. 满足规则：语言未知的中文字幕（`zh`）算满足任一中文目标；`zh-cn` 不满足 `zh-tw`，反之亦然；`zh-HK` 归一为繁体中文。
-
-**重试与状态（SQLite）**
-
-- 数据库默认在 Docker 数据卷 `/data/state.db`（本地运行默认 `data/state.db`，可用 `DB_PATH` 修改）；两张表：`attempts`（每个媒体 + 语言的状态：`downloaded` / `no_result` / `failed`）与 `downloads`（下载历史：字幕源、来源 ID、文件名、大小、时间）。
-- 已下载的字幕文件如果被手动删除，下一轮会重新补抓。
-- 给某个源临时加了配额/频率限制或 Token 失效时，该源本轮停用，但**不会**把条目记为“无结果”，稍后的轮次仍可补抓；只有所有启用的源都正常返回空结果才记录 `no_result`。
-- 想整体重新检查，删除数据库文件即可（`docker compose down && docker volume rm <项目名>_emby-subtitle-data`，或直接删除 `DB_PATH`）。
-
-### 字幕源
-
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `ASSRT_TOKEN` | 空 | 伪射手 API Token（assrt.net 用户面板获取）；不填则不启用伪射手 |
-| `ASSRT_API_BASE` | `https://api.assrt.net/v1` | 伪射手 API 地址；只写域名时自动补 `/v1`。备用：`http://api.makedie.me/v1`（明文 HTTP，谨慎使用） |
-| `ASSRT_REQUESTS_PER_MINUTE` | `18` | 自限速（官方配额为每 Token+IP 每分钟 20 次）；收到配额超限（30900 / 429）会停用伪射手本轮剩余请求 |
-| `XUNLEI_API_URL` | `https://api-shoulei-ssl.xunlei.com/oracle/subtitle` | 迅雷字幕接口（一般无需修改） |
-
-#### 迅雷字幕（无需账号）
-
-- 接口：`GET {XUNLEI_API_URL}?gcid=&cid=&name=<文件名或片名>`；按名称检索，**.strm 文件无需读取视频内容**即可搜索。
-- 查询顺序：有意义的完整文件名（如 `Inception (2010).strm`、`Show.S01E02.1080p.mkv`）→ 片名 + 年份 / 片名 + `SxxEyy`（以及 Emby 提供的原始片名）。
-- 候选过滤：
-  - 仅接受 `srt / ass / ssa / vtt / sub`；跳过 `smi`、未知语言或非目标语言；
-  - 解析 `languages`（如 `简体&英语`、`繁体`）与 `simple_name` 前缀；
-  - 标题校验：候选的 `simple_name`（去掉语言标签）与 `name` 需与目标片名/剧名有足够词元重合（≥60%），防止迅雷无结果时返回其它剧集的同集数字幕或无关影片；
-  - 电影：`simple_name` 明确标注年份且与目标相差超过 1 年则剔除；
-  - 剧集：必须能从候选名称确认季/集一致（`S01E02`、`第2集`、`EP02` 等），避免宽泛查询串集；
-  - 时长：Emby 提供 `RunTimeTicks` 时，过滤超出 `SUBTITLE_DURATION_TOLERANCE` 的候选（几乎能过滤掉花絮、预告和错配版本）。
-- 排序：原始相关度顺序 + 字幕格式（`srt` 优先）、中文目标下的双语字幕（如“简英”）加分、时长接近度加分。
-- 下载后自动把 GBK / Big5 等编码转换为 UTF-8。
-
-#### 伪射手 Assrt（需要 Token）
-
-- 请求头使用 `Authorization: Bearer <ASSRT_TOKEN>`，Token 不出现在 URL 中；API 请求内置每分钟限速。
-- 查询顺序：片名 + 年份 → 片名（以及 Emby 的原始片名）→ 剧集 `片名 SxxEyy` → 文件名（`is_file=1`）。每次最多 4 个查询（第一个有匹配候选即停止）。
-- 兼容旧版字段（`id`/`native_name`/`lang.langlist`/`lang.desc`）与新版字段（`fileid`/`sub_name`/`m_langn`/`m_lang`）。
-- 候选过滤：年份 / 片名相似度（电影）、季/集匹配或整季包（剧集）、语言（`langchs` / `langcht` / `langeng` / `langdou` + 描述）；跳过 `VobSub`、`PGS` 等不支持的图形字幕。
-- 下载：
-  1. `GET /sub/detail?id=...` 获取临时下载地址；
-  2. 若 `filelist` 存在：下载匹配目标语言（及集数）的单个文件；直链失败（例如 493）则回退整包；
-  3. 整包下载后解压（ZIP 用标准库；RAR / 7z 调用镜像内的 `7z` 或 `bsdtar`），在包内按**目标语言 + 集数**选出最佳字幕：
-     - 文件名语言标记如 `.chs` / `.cht` / `.简体&英文` / `.简英.ass` 等；
-     - 中文目标下双语文件优先于单语；同语言下 `srt` 优先于 `ass`；
-     - 整季包（如 `S01 Complete`、`第一季 全集`）必须能在包内找到目标集数对应的文件，否则视为失败并尝试下一个候选；
-     - 忽略字体、图片、说明等非字幕文件，防压缩炸弹/路径穿越（大小、成员数上限）。
-- 配额超限（状态码 `30900` 或 HTTP 429）或 Token 无效（`20001`/1、401/403）时停用伪射手本轮剩余请求，其它字幕源不受影响。
-
-**多字幕源如何配合**
-
-- 按 `SUBTITLE_PROVIDERS` 顺序逐个字幕源处理：**先让第一个源依次尝试该媒体所有缺失的目标语言**（每种语言最多 3 个候选），都不行再换下一个源兜底。这样主源（迅雷）能补到繁体/简体时，不会提前消耗备用源（伪射手）的限速配额。
-- 某个源无结果/出错/候选全部下载失败 → 换下一个源；只有所有启用的源都正常尝试完仍无结果才写入 `no_result`；有源因配额/认证被停用时不写状态，下一轮/很快重试。
-- 达到 `MAX_SUBS_PER_ITEM` 上限后，其余缺失语言本轮不再处理也不写状态，下一轮会重新评估（已有字幕的会自动跳过）。
-
-### 运行与日志
-
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `RUN_ONCE` | `false` | `true`=运行一轮后退出；`false`=常驻循环 |
-| `SCAN_INTERVAL_MINUTES` | `720` | 常驻模式下两轮之间的间隔（分钟）；每轮结束到下一轮开始计时 |
-| `DRY_RUN` | `false` | 只扫描、判断缺失并搜索候选，不下载、不写字幕、不写数据库；可配合 `--once --dry-run` 使用 |
-| `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL` |
-| `DB_PATH` | Docker 内 `/data/state.db` | 状态数据库路径 |
-| `TZ` | `Asia/Shanghai` | 日志时区（docker-compose 与镜像默认） |
-| `MEDIA_ROOT` | `/mnt/media` | 仅 docker-compose：宿主机媒体目录，挂载到容器 `/mnt/media` |
-
-命令行参数（覆盖对应环境变量）：
-
-| 参数 | 说明 |
-| --- | --- |
-| `--once` | 运行一轮后退出 |
-| `--dry-run` | 只检查不下载（可与 `--once` 连用） |
-| `--check` | 配置/数据库/Emby/各字幕源自检后退出；全部通过返回 0，有失败返回 1，配置错误返回 2 |
-| `--verbose` | DEBUG 日志 |
-| `--version` | 版本号 |
-
-退出码（`--once` / `--check`）：`0` 成功；`1` 连接 Emby 失败/同步异常/自检失败；`2` 配置错误；`130` 被 Ctrl+C 中断。常驻模式遇到单轮异常会记录错误并在下个周期重试；配置错误直接退出。
+- 所有配置在页面编辑（见上表），**保存到数据库 `settings` 表**；不依赖环境变量、无需重启
+- 保存成功后立即替换运行期配置、写入日志，并触发常驻循环立刻同步；若媒体目录或监听参数变化，会自动停止旧监听并按新配置重启
+- 密钥（Emby API Key / 伪射手 Token / 访问密码）不会回显：显示“已设置（留空保持不变）”，填写则覆盖，也可勾选“清除”
+- **主字幕源 / 备用字幕源**：主源必选，备用可选；两者不能相同（相同会去重）；伪射手在任一位置都必须填 Token；保存时完整校验并给出中文错误提示
+- 测试按钮：`POST /api/settings/test` 分别测试当前已保存配置的 Emby / 迅雷 / 伪射手连通性
+- 访问控制：设置/清除密码立即生效（HTTP Basic Auth 保护全部页面与 API；之后浏览器需重新登录）
+- 启动引导信息（只读展示）：数据库路径、Web 监听地址/端口、版本 —— `DB_PATH`、`WEB_PORT`、`WEB_HOST` 属于启动参数，修改需重启容器
 
 ---
 
-## `.strm` 支持说明
+## 无人值守：新片入库自动下载
 
-- 扫描与 Emby 获取都将 `.strm` 视为媒体文件，字幕命名基于 `.strm` 文件名：
-  - `电影/流浪地球 (2019)/流浪地球 (2019).strm` → `流浪地球 (2019).zh-CN.srt`
-  - `剧集/庆余年/Season 1/庆余年.S01E01.2160p.strm` → `庆余年.S01E01.2160p.zh-CN.srt`
-- 程序**不会**读取或下载 `.strm` 指向的远程视频，仅使用：
-  - Emby 返回的元数据（`Path`、片名、年份、时长、已有字幕流等）；
-  - `.strm` 文件名 / 目录名（季集、年份、标题）；
-  - 迅雷按文件名/片名检索，因此不依赖本地视频文件。
-- 请确保存放 `.strm` 的目录（以及云盘挂载 / 软链接实际指向的目录）以**可写**方式挂载到容器；程序写入后需对 Emby 可见。
-- Emby 发现新字幕：程序在写入后会调用 `POST /Library/Refresh`（`EMBY_REFRESH=true`）；如果 Emby 媒体库已开启实时监控，也可自行发现。若仍未显示，可在 Emby 中刷新该媒体元数据。
-- 纯本地模式（未配置 Emby）下，远端 `.strm` 视频里内嵌的字幕无法感知，只依据同目录外挂字幕判断；配置 Emby 后可读取 `MediaStreams`（若 Emby 已探测到）。
+- **新片监听**（`WATCH_ENABLED=true` 默认开启，间隔 `WATCH_INTERVAL_SECONDS=15`，均在设置页可调）：
+  - 常驻线程每隔 N 秒扫描 `MEDIA_PATHS`，对比**媒体文件集合**（视频扩展名 + `.strm`）的增删
+  - 新增媒体文件 → 等下一轮确认没有持续变化（批量入库防抖；持续变动最多等 60 秒强制触发）→ 触发常驻循环立刻同步
+  - 程序自己写入的字幕、海报、nfo 等文件变化**不会触发**（只比较媒体文件集合，避免死循环）
+  - 删除媒体文件也会触发一次同步（刷新媒体库快照）
+  - 媒体目录或监听开关在页面修改并保存后，自动重启监听线程
+- **定时全量同步兜底**：`SCAN_INTERVAL_MINUTES`（默认 720 分钟，可页面修改）；对于网络挂载/FUSE 目录如果目录事件有延迟，可把间隔调短（例如 15~30 分钟）
+- **已有字幕自动跳过**：每轮只处理缺失字幕的媒体；已满足、已下载、处于无结果/失败等待期的条目都会快速跳过
+- 页面「保存设置」「同步媒体库」「条目重试」也都会唤醒常驻循环立即处理
+- 未配置媒体来源时不再报错退出：常驻模式后台等待，在「设置」页保存后自动开始第一轮扫描
+
+---
+
+## 数据库与字幕状态
+
+SQLite（`DB_PATH`；Docker 内默认 `/data/state.db`，位于 `emby-subtitle-data` 卷），WAL 模式：
+
+| 表 | 作用 | 关键字段 |
+| --- | --- | --- |
+| `media` | **媒体库快照：哪些有/缺哪些字幕** | `path`(主键)、`kind`、`title/year/season/episode/duration_ms`、`existing_langs`、`missing_langs`、`unlabeled`、`scan_id`、`updated_at` |
+| `attempts` | **每个媒体+语言的字幕获取状态** | 主键 `(media_path, language)`、`status`(`downloaded`/`no_result`/`failed`)、`attempts`、`last_attempt_at`、`subtitle_path`、`provider`、`error` |
+| `downloads` | 下载/手动录入历史 | `media_path`、`language`、`provider`(xunlei/assrt/manual)、`source_id`、`release`、`subtitle_path`、`size_bytes`、`downloaded_at` |
+| `runs` | 每轮同步汇总（保留最近 200 轮） | `scanned_items`、`skipped_existing`、`missing_items`、`downloaded`、`no_result`、`failed`、`deferred`、`retry_later`、`duration_s` 等 |
+| `settings` | **页面保存的全部配置**（JSON） | `key='config'`、`value`、`updated_at` |
+
+**字幕状态流转（`attempts.status`，按 媒体+语言）**
+
+```
+无记录（首次或新缺失）
+   ├─ 下载成功 ──▶ downloaded
+   │      · 写入 <媒体同名>.<语言标签>.<扩展名>（.zh-CN.srt / .zh-TW.srt / .en.srt …）
+   │      · 同一事务：downloads 新增历史 + media 加入 existing_langs、移出 missing_langs
+   │      · 之后每轮看到字幕存在直接跳过；文件被删则下轮允许重新下载
+   ├─ 无候选/全不匹配 ──▶ no_result    （RETRY_NO_RESULT_HOURS 默认 24h 内不再请求）
+   └─ 搜索/下载/写文件出错 ──▶ failed  （RETRY_FAILED_MINUTES 默认 30min 内不再请求）
+特殊：字幕源配额超限/认证失败 → 本轮停用该源，条目不写状态(deferred)，下轮立即重试；
+      手动重试忽略等待期强制重跑；手动搜索下载/上传同样记为 downloaded(provider=manual)；
+      每媒体多个目标语言：主源先全部尝试，再由备用源兜底；达到 MAX_SUBS_PER_ITEM 的其余语言本轮不写状态。
+```
+
+- 每轮同步开始时 `replace_media_snapshot()` 按 `path` upsert 快照并清理本轮不再存在的旧条目（本轮扫描为空时保留旧快照，避免挂载异常清空）
+- 想重置重试节奏：停止容器后删除 `DB_PATH`（或删除卷 `emby-subtitle-data`）；本地删除 `data/state.db`/对应文件即可
+
+---
+
+## 媒体目录映射与 `.strm`
+
+`.strm` 只是写着远程视频地址的**文本文件**，程序不解析/不下载远程视频，只把它当普通媒体：按文件名/目录/Emby 元数据搜索字幕，写成同目录同名的外挂字幕。
+
+1. **宿主机目录 → 容器内目录**：`-v "/.../Mediary Scout:/strm:rw"`，然后在页面「设置 → 媒体目录」填 `/strm`（需可写；Emby / LiMe 也要能看到同一目录）
+2. **Emby 路径 ≠ 容器内路径**：在设置页「Emby 路径映射」填，每行一条，最长前缀优先，例如 `/volume1/media=/mnt/media`；两者一致或仅本地扫描时留空
+3. **Emby 不返回本地路径**（如 LiMe，API 只有 `http://.../Videos/..` 流地址）：程序自动探测并跳过 Emby 元数据，以 `MEDIA_PATHS` 本地扫描为准，Emby 仅用于下载后刷新——无需路径映射
+4. 媒体库页顶部和概览页配置摘要都会展示当前生效的映射方便核对；`/api/poster` 也只能读取 `MEDIA_PATHS` 目录内的海报图片
+
+---
+
+## 启动引导环境变量（仅这些）
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `TZ` | `Asia/Shanghai` | 日志/时间显示时区（镜像/`.env`） |
+| `WEB_ENABLED` | `true` | 是否启动 Web 控制台（关闭后无法页面配置，不建议） |
+| `WEB_HOST` | `0.0.0.0` | 容器内监听地址 |
+| `WEB_PORT` | `8090` | 容器内监听端口；docker-compose 会把宿主机同端口映射进来 |
+| `DB_PATH` | Docker 内 `/data/state.db`（本地 `data/state.db`） | 状态数据库 + 页面设置存放位置 |
+| `LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL` |
+| `RUN_ONCE` | `false` | `true`=跑一轮退出（也可命令行 `--once`） |
+| `DRY_RUN` | `false` | 只搜不下载（也可 `--dry-run`） |
+| `MEDIA_ROOT` | `/mnt/media` | 仅 docker-compose 用：宿主机媒体目录，挂载到容器 `/mnt/media` |
+
+> 其它旧版环境变量（`EMBY_URL`、`MEDIA_PATHS`、`SUBTITLE_LANGS`、`SUBTITLE_PROVIDERS`、`ASSRT_TOKEN` 等）仅在数据库还没有 `settings` 记录时作为**首次启动默认值**兼容读取；一旦在页面保存过设置，一切以数据库里的设置为准。新部署无需填写它们。
+>
+> 命令行参数：`--once`（一轮后退出）、`--dry-run`（只检查/搜索）、`--check`（自检）、`--verbose`（DEBUG）、`--version`。
+
+---
+
+## 字幕源说明
+
+### 主字幕源 / 备用字幕源
+
+- 设置页「主字幕源」「备用字幕源」两个下拉：`xunlei`、`assrt`（备用可选“不启用”）
+- 对每个媒体：主源依次尝试所有缺失目标语言（每种语言最多 3 个候选），全部不行/无结果/出错/配额受限后再用备用源兜底
+- 保存校验：主源必填；选择伪射手（无论主/备）必须填 Token；主源=备用源自动去重
+- 每个源都可单独「测试」连通性
+
+### 迅雷字幕（免账号）
+
+- 接口默认 `https://api-shoulei-ssl.xunlei.com/oracle/subtitle`（设置页可改）
+- 按文件名 / `片名 + 年份` / `片名 + SxxEyy` 搜索；`.strm` 无需读取视频内容
+- 过滤：仅接受 `srt/ass/ssa/vtt/sub`；跳过 `smi`/未知语言/非目标语言；**标题词元校验**（候选 `simple_name`+`name` 与目标片名/剧名重合 ≥60%，防止无结果时返回其它剧同集数字幕）；电影年份 ±1 过滤；剧集季/集一致；Emby 提供时长时按时长容差过滤花絮/错配版本
+- 编码自动识别 UTF-8 / UTF-16（含奇数长度 BOM）/ GBK / Big5 并转 UTF-8
+
+### 伪射手 Assrt（需 Token）
+
+- Token 在 assrt.net 用户面板 `usercp.php` 获取；API 地址默认 `https://api.assrt.net/v1`，部分网络可用镜像 `http://api.makedie.me/v1`（明文 HTTP，注意风险）；每分钟请求数默认 18（官方配额 20）
+- 查询顺序：`片名 + 年份` → `片名`（及原名）→ 剧集 `片名 SxxEyy` → 文件名 `is_file=1`；兼容旧字段与新版 `fileid/sub_name/m_langn`
+- 语言解析兼容 `lang.langlist` + `lang.desc` 及新版 `m_langn/m_lang`；过滤年份/片名相似度/季集/整季包；支持整季包按集数选包内文件
+- 下载：detail → `filelist` 直链优先，失败/缺失时回退整包（ZIP 标准库；RAR/7z 用镜像内 `7z`/`bsdtar`）→ 在包内按目标语言+集数选最佳字幕（双语优先、srt>ass）；忽略字体/图片；防压缩炸弹/路径穿越
+- 配额超限（30900/429）或 Token 无效（20001/1、401/403）→ 本轮停用该源，条目 deferred 不记失败，由另一源继续或下轮重试
 
 ---
 
 ## 常见问题
 
-**Q：`--check` 或运行时报 Emby 401 / 404？**
-A：401 = `EMBY_API_KEY` 无效，确认是管理员 API Key；404 = `EMBY_URL` 不对，填 `http://IP:8096` 即可（程序自动补 `/emby` 前缀）。路径映射问题会在 `--check` 中提示“N 个路径在本机存在”。
+**Q：全新启动页面显示“尚未完成配置”/媒体库为空？**
+A：正常。打开「设置」页填写媒体目录（容器内已挂载的路径）或 Emby 信息 + 字幕源，点「保存设置并立即同步」即可，保存后自动开始同步并启动新片监听。
 
-**Q：Emby 有纪录片/动画在别的目录，没有处理？**
-A：`MEDIA_PATHS` 设置后只扫描这些目录；把其它目录加进 `MEDIA_PATHS`（分号/换行分隔），或者留空 `MEDIA_PATHS` 完全按 Emby 路径处理（需挂载路径并配合 `EMBY_PATH_MAPPING`）。
+**Q：新片入库多久会自动补字幕？**
+A：默认每 15 秒检查一次 `MEDIA_PATHS`，新增 `.strm`/视频文件稳定后自动触发同步（通常几十秒内）。网络挂载目录如有延迟，可把「监听间隔」调小，或把「定时全量同步间隔」调短（例如 30 分钟）兜底。
 
-**Q：已有 `.srt` 但程序又下载了一份？**
-A：默认无语言标记的 `Movie.srt` 算已有字幕，不应重复下载；如你开启了 `IGNORE_UNLABELED_SUBTITLES=true` 则只认带语言标记的字幕。检查是否目标语言不同（已有 `zh-CN` 仍会补缺失的 `zh-TW`，如 `MAX_SUBS_PER_ITEM>1` 或已有 zh-cn 时）。
+**Q：Emby 路径和容器内不一样 / LiMe 不返回路径？**
+A：在「设置 → Emby 路径映射」按行填 `Emby路径=容器内路径`；LiMe 自动回退本地扫描，只需填对媒体目录并挂载好。
 
-**Q：为什么某个媒体这轮没搜？**
-A：看 DEBUG 日志。常见原因：处于重试等待期（`RETRY_NO_RESULT_HOURS` / `RETRY_FAILED_MINUTES`）；已有目标语言字幕/无标记字幕；`MAX_SUBS_PER_ITEM` 限制；所有字幕源本轮被停用（配额/认证）。
+**Q：迅雷搜不到 / 返回别的剧集？**
+A：迅雷搜不到时会返回其它剧同集数结果，程序已用标题词元+集数校验过滤。可配置伪射手作为备用源提高命中；确实没有字幕的会记 `no_result`，24 小时后自动再试。
 
-**Q：迅雷搜到的是花絮/错配版本？**
-A：迅雷结果依赖名称匹配和过滤规则。配置 Emby 后可用 `RunTimeTicks` 时长过滤；可调小 `SUBTITLE_DURATION_TOLERANCE`。仍然匹配错误时，可把 `SUBTITLE_PROVIDERS` 顺序改为 `assrt,xunlei` 或仅用 `assrt`，并提交具体片名以便改进过滤。
+**Q：手动搜索某个中文别名搜不到？**
+A：「关键词」会作为独立片名搜索（不再受当前剧集/集数限制）；留空才按当前媒体信息搜索。下载的候选会保存为当前媒体的字幕文件（覆盖同名），由你手动确认。
 
-**Q：伪射手报 `invalid token`（20001）？**
-A：检查 `ASSRT_TOKEN` 是否为用户面板中的 32 位 Token；重新生成后更新 `.env` 并重启容器。
+**Q：容器写字幕报 Permission denied？**
+A：容器默认以 uid 1000 的 `app` 用户运行。确保宿主机媒体目录对 uid 1000 可写（`chown -R 1000:1000 媒体目录`），或运行容器时加 `--user 0:0`。
 
-**Q：伪射手超时/连接被重置？**
-A：`api.assrt.net` 在部分网络下不稳定，可尝试 `.env` 中 `ASSRT_API_BASE=http://api.makedie.me/v1`（HTTP 明文会暴露 Token，请自行评估网络环境）或稍后重试；即使伪射手不可用，迅雷字幕仍会继续工作。
+**Q：怎么升级 / 重置？**
+A：`git pull && docker compose up -d --build`。重置字幕状态与重试节奏：停止后删除 `emby-subtitle-data` 卷（会同时清空页面设置，重新打开设置页配置即可）；仅重置同步数据不想丢设置：手动清空 `media/attempts/downloads/runs` 表或删除卷后重新保存设置。
 
-**Q：容器写字幕报 `Permission denied`？**
-A：容器以 uid/gid `1000` 的 `app` 用户运行；请确保宿主机媒体目录对 uid 1000 可写（`chown -R 1000:1000 /你的/媒体目录` 或 `chmod`），或在 compose 中使用 `user: "你的uid:你的gid"`。
-
-**Q：怎么升级 / 替换 / 重跑？**
-A：`git pull && docker compose up -d --build`。重置历史：停止服务后删除数据卷；只重跑单轮：`docker compose run --rm emby-subtitle python -m app --once`。
-
-**Q：迅雷接口未来失效怎么办？**
-A：迅雷接口是公开但非正式文档化接口；可先检查 `XUNLEI_API_URL` 并关注日志，必要时修改 `app/providers/xunlei.py` 或新增字幕源（实现 `app/providers/base.py` 的 `SubtitleProvider` 并在 `app/providers/__init__.py` 注册即可）。
+**Q：设置里的数据库/端口改不了？**
+A：`DB_PATH`、`WEB_PORT`、`WEB_HOST` 是容器启动前的引导参数，需在 `docker run -p ... -e WEB_PORT=...` / `.env` 中设置后重启；其余配置全部在页面修改并即时生效。
 
 ---
 
@@ -326,16 +293,21 @@ A：迅雷接口是公开但非正式文档化接口；可先检查 `XUNLEI_API_
 ```
 app/
   __main__.py            python -m app 入口
-  main.py                CLI、自检、常驻循环、run_sync
-  config.py              环境变量解析与校验
+  main.py                CLI、自检、常驻循环（含监听/触发/配置热更新）
+  config.py              启动引导配置 + 字段校验
+  settings.py            页面设置存储（settings 表、校验、主/备用源、即时生效）
+  watcher.py             新片入库监听（媒体文件集合对比 → 触发同步）
   models.py              数据模型与异常
   naming.py              文件名解析、语言归一化、字幕命名、外挂字幕识别
   scanner.py             媒体目录扫描与 Emby 路径映射
-  emby.py                Emby API 客户端（媒体库、Items、字幕流、刷新）
+  emby.py                Emby/LiMe API 客户端（媒体库、字幕流、刷新、路径缺失回退）
   http.py                标准库 HTTP 客户端（重试/超时/gzip）
-  engine.py              同步主流程（发现→缺失→搜索→保存→状态→刷新）
-  state.py               SQLite 状态与历史
-  subtitles.py           字幕解包、编码转换、合法性校验
+  engine.py              同步主流程（发现→快照→缺失→主备源→保存→更新状态→刷新）
+  state.py               SQLite：media / attempts / downloads / runs
+  manual.py              手动操作：单条重试 / 关键词搜索 / 下载候选 / 上传录入
+  web.py                 内置 Web 控制台（LiveStatus + API + 设置/媒体库/手动接口 + 海报）
+  webui.html             控制台前端单页（概览/媒体库卡片墙/弹窗/设置，无外部依赖）
+  subtitles.py           字幕解包、编码转换（UTF-16/GBK/Big5…）、合法性校验
   archives.py            ZIP / RAR / 7z 解压
   providers/
     base.py              字幕源接口
@@ -350,20 +322,20 @@ Dockerfile / docker-compose.yml / .env.example
 要求 Python 3.10+（镜像为 3.12）。
 
 ```bash
-# 运行全部单元/集成测试（约 120+ 用例，全部使用本地假 HTTP 服务，不访问外网）
+# 全部测试（158 个用例，使用本地假 HTTP 服务，不访问外网）
 python3 -m unittest discover -s tests -t . -v
 
-# 可选：真实接口在线测试（会访问迅雷/伪射手）
+# 可选：真实接口在线测试
 RUN_LIVE_TESTS=1 python3 -m unittest tests.test_live -v
 
-# 本地直接运行
-MEDIA_PATHS=/tmp/media SUBTITLE_PROVIDERS=xunlei RUN_ONCE=true DB_PATH=/tmp/emby-sub.db \
-  python3 -m app --once --dry-run
+# 本地运行（仅需 DB 路径；其余在页面设置里配）
+DB_PATH=/tmp/emby-sub.db WEB_PORT=8090 python3 -m app
+# 打开 http://127.0.0.1:8090 → 设置 → 填媒体目录/字幕源 → 保存并立即同步
 ```
 
 ## 说明与注意事项
 
-- 本项目仅做个人媒体库的字幕整理与补全，请遵守字幕源的服务条款及所在地法律法规，不要高频抓取或用于商业用途。
-- 迅雷字幕接口无需登录，但接口与返回字段可能随时调整；伪射手配额以官方说明为准（默认每分钟 20 次）。程序已内置限速、重试与缓存策略。
-- `.env` 含 Emby API Key 与伪射手 Token，请勿提交到公开仓库；建议文件权限 `chmod 600 .env`。
-- 程序写入的字幕为 UTF-8 编码；如 Emby 或播放器无法显示中文，请确认播放器/字体设置，字幕文件本身已统一转码。
+- 本项目仅做个人媒体库的字幕整理与补全，请遵守字幕源服务条款及所在地法律法规，不要高频抓取或用于商业用途。
+- 迅雷字幕接口为公开但非正式文档化接口，可能随时调整；伪射手配额以官方为准（默认每分钟 20 次，程序内置限速/重试）。
+- 页面设置（含 Token/API Key/访问密码）保存在 SQLite `settings` 表中，请保管好 `DB_PATH` 对应文件/数据卷；Web 控制台默认无登录，暴露到非可信网络前请在设置页设置访问密码或通过反向代理加 HTTPS/鉴权。
+- 程序写入的字幕统一为 UTF-8；如播放器显示异常请检查播放器/字体设置。

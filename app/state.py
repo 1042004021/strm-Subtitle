@@ -29,6 +29,43 @@ CREATE TABLE IF NOT EXISTS downloads (
     downloaded_at   REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_downloads_path ON downloads(media_path, language);
+CREATE TABLE IF NOT EXISTS runs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at      REAL NOT NULL,
+    finished_at     REAL NOT NULL,
+    duration_s      REAL,
+    scanned_items   INTEGER DEFAULT 0,
+    skipped_existing INTEGER DEFAULT 0,
+    missing_items   INTEGER DEFAULT 0,
+    downloaded      INTEGER DEFAULT 0,
+    no_result       INTEGER DEFAULT 0,
+    failed          INTEGER DEFAULT 0,
+    deferred        INTEGER DEFAULT 0,
+    retry_later     INTEGER DEFAULT 0,
+    skipped_invalid INTEGER DEFAULT 0,
+    skipped_missing_file INTEGER DEFAULT 0,
+    provider_errors INTEGER DEFAULT 0,
+    emby_items      INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS media (
+    path            TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,              -- movie | episode
+    title           TEXT NOT NULL,
+    original_title  TEXT,
+    year            INTEGER,
+    season          INTEGER,
+    episode         INTEGER,
+    duration_ms     INTEGER,
+    emby_id         TEXT,
+    meta_source     TEXT,
+    existing_langs  TEXT NOT NULL DEFAULT '',   -- 已有字幕语言 token（逗号分隔）
+    missing_langs   TEXT NOT NULL DEFAULT '',   -- 仍缺失的目标语言（逗号分隔）
+    unlabeled       INTEGER NOT NULL DEFAULT 0, -- 是否存在无语言标记的字幕
+    scan_id         INTEGER NOT NULL DEFAULT 0,
+    updated_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_missing ON media(missing_langs);
+CREATE INDEX IF NOT EXISTS idx_media_kind ON media(kind);
 """
 
 
@@ -168,6 +205,130 @@ class State:
                 """,
                 (media_path, language, provider, source_id or "", (release or "")[:500], subtitle_path, int(size), now),
             )
+            self._mark_media_subtitle_conn(conn, media_path, language, now)
+
+    @staticmethod
+    def _mark_media_subtitle_conn(conn: sqlite3.Connection, media_path: str, language: str, now: float) -> None:
+        """下载/录入字幕后更新媒体库快照：记录已有语言并移除对应缺失语言。"""
+        row = conn.execute("SELECT existing_langs, missing_langs FROM media WHERE path=?", (media_path,)).fetchone()
+        if not row:
+            return
+        existing = [x for x in (row[0] or "").split(",") if x]
+        if language and language not in existing:
+            existing.append(language)
+        missing = [x for x in (row[1] or "").split(",") if x and x != language]
+        conn.execute(
+            "UPDATE media SET existing_langs=?, missing_langs=?, updated_at=? WHERE path=?",
+            (",".join(sorted(existing)), ",".join(missing), float(now), media_path),
+        )
+
+    # ------------------------------------------------------------------
+    # 媒体库快照（供 Web 面板的“媒体库 / 缺失字幕”视图使用）
+    # ------------------------------------------------------------------
+    MEDIA_COLUMNS = [
+        "path", "kind", "title", "original_title", "year", "season", "episode", "duration_ms",
+        "emby_id", "meta_source", "existing_langs", "missing_langs", "unlabeled", "scan_id", "updated_at",
+    ]
+
+    def replace_media_snapshot(self, rows: list[dict], scan_id: int, now: float) -> None:
+        """用本次扫描结果刷新 media 表，并清理已不存在的旧条目（rows 为空时不清理，避免挂载异常清空快照）。"""
+        if not rows:
+            return
+        payload = [
+            (
+                r["path"], r["kind"], r["title"], r.get("original_title"), r.get("year"), r.get("season"),
+                r.get("episode"), r.get("duration_ms"), r.get("emby_id"), r.get("meta_source") or "local",
+                r.get("existing_langs") or "", r.get("missing_langs") or "", 1 if r.get("unlabeled") else 0,
+                int(scan_id), float(now),
+            )
+            for r in rows
+        ]
+        conn = self._db()
+        with conn:
+            conn.executemany(
+                """
+                INSERT INTO media(path, kind, title, original_title, year, season, episode, duration_ms,
+                                  emby_id, meta_source, existing_langs, missing_langs, unlabeled, scan_id, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    kind=excluded.kind, title=excluded.title, original_title=excluded.original_title,
+                    year=excluded.year, season=excluded.season, episode=excluded.episode,
+                    duration_ms=excluded.duration_ms, emby_id=excluded.emby_id, meta_source=excluded.meta_source,
+                    existing_langs=excluded.existing_langs, missing_langs=excluded.missing_langs,
+                    unlabeled=excluded.unlabeled, scan_id=excluded.scan_id, updated_at=excluded.updated_at
+                """,
+                payload,
+            )
+            conn.execute("DELETE FROM media WHERE scan_id != ?", (int(scan_id),))
+
+    def get_media_row(self, path: str) -> Optional[dict]:
+        row = self._db().execute("SELECT * FROM media WHERE path=?", (path,)).fetchone()
+        if not row:
+            return None
+        return dict(zip(self.MEDIA_COLUMNS, row))
+
+    def record_run(self, started_at: float, finished_at: float, stats) -> None:
+        """记录一轮同步的汇总，供 Web 面板查看历史（仅保留最近 200 轮）。"""
+        conn = self._db()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO runs(started_at, finished_at, duration_s, scanned_items, skipped_existing,
+                                 missing_items, downloaded, no_result, failed, deferred, retry_later,
+                                 skipped_invalid, skipped_missing_file, provider_errors, emby_items)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    float(started_at), float(finished_at), float(getattr(stats, "duration_s", 0.0)),
+                    int(stats.scanned_items), int(stats.skipped_existing), int(stats.missing_items),
+                    int(stats.downloaded), int(stats.no_result), int(stats.failed), int(stats.deferred),
+                    int(stats.retry_later), int(stats.skipped_invalid), int(stats.skipped_missing_file),
+                    int(stats.provider_errors), int(stats.emby_items),
+                ),
+            )
+            conn.execute(
+                "DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 200)"
+            )
+
+    def recent_runs(self, limit: int = 20) -> list[dict]:
+        rows = self._db().execute(
+            "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 200)),)
+        ).fetchall()
+        cols = [d[0] for d in self._db().execute("SELECT * FROM runs LIMIT 0").description or []]
+        return [dict(zip(cols, r)) for r in rows]
+
+    def list_attempt_keys_non_downloaded(self) -> set[tuple[str, str]]:
+        rows = self._db().execute(
+            "SELECT media_path, language FROM attempts WHERE status != 'downloaded'"
+        ).fetchall()
+        return {(r[0], r[1]) for r in rows}
+
+    def reconcile_attempts(self, fulfilled: dict[tuple[str, str], Optional[str]]) -> int:
+        """状态校对：把“无结果/失败”但当前已存在对应字幕的旧记录（升级前/其它工具写入）校正为 downloaded。
+
+        fulfilled: {(media_path, language): 找到的字幕文件路径或 None}
+        返回更新的记录数。不会改动下载历史与其它状态。
+        """
+        if not fulfilled:
+            return 0
+        conn = self._db()
+        updated = 0
+        with conn:
+            rows = conn.execute(
+                "SELECT media_path, language, subtitle_path FROM attempts WHERE status != 'downloaded'"
+            ).fetchall()
+            for media_path, language, old_path in rows:
+                key = (media_path, language)
+                if key not in fulfilled:
+                    continue
+                new_path = fulfilled[key] or old_path
+                conn.execute(
+                    "UPDATE attempts SET status='downloaded', subtitle_path=?, error=NULL "
+                    "WHERE media_path=? AND language=?",
+                    (new_path, media_path, language),
+                )
+                updated += 1
+        return updated
 
     def totals(self) -> dict[str, int]:
         row = self._db().execute(

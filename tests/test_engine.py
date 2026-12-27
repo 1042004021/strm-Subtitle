@@ -315,6 +315,15 @@ class TestFullSync(EngineCase):
         self.assertEqual((dl_row[0], dl_row[1]), ("xunlei", "I1"))
         self.assertGreater(dl_row[2], 10)
         self.assertTrue(dl_row[3].endswith("Inception (2010).zh-CN.srt"))
+        # 媒体库快照：6 个条目，下载/已有后 missing 全部清零；Inception 的已有语言包含 zh-cn
+        media_rows = state._db().execute("SELECT existing_langs, missing_langs FROM media").fetchall()
+        self.assertEqual(len(media_rows), 6)
+        self.assertTrue(all(r[1] == "" for r in media_rows))
+        inc_row = state._db().execute("SELECT existing_langs, missing_langs FROM media WHERE path=?", (strm_path,)).fetchone()
+        self.assertIn("zh-cn", inc_row[0].split(","))
+        # 历史轮次
+        run_rows = state._db().execute("SELECT scanned_items, skipped_existing, downloaded, no_result, failed FROM runs").fetchall()
+        self.assertEqual([tuple(r) for r in run_rows], [(6, 3, 3, 0, 0)])
         state.close()
 
         # ---- 第二轮：全部跳过、不再请求迅雷/伪射手、不再刷新 Emby ----
@@ -333,6 +342,9 @@ class TestFullSync(EngineCase):
         self.assertEqual(len(xl_srv.requests), xl_count)
         self.assertEqual(assrt_srv.requests, [])
         self.assertEqual(emby_state["refresh"], 1)
+        runs2 = state2._db().execute("SELECT scanned_items, skipped_existing, downloaded FROM runs ORDER BY id").fetchall()
+        self.assertEqual([tuple(r) for r in runs2], [(6, 3, 3), (6, 6, 0)])
+        self.assertEqual(state2._db().execute("SELECT COUNT(*) FROM media").fetchone()[0], 6)
         state2.close()
 
 
@@ -638,6 +650,43 @@ class TestEngineModes(EngineCase):
         self.assertTrue((self.media / "movies/Exists (2020)/Exists (2020).zh-CN.srt").is_file())
         self.assertEqual(emby_state["refresh"], 1)
         self.assertEqual([r["params"]["name"] for r in xl.requests_for("/oracle/subtitle")], ["Exists (2020).mkv"])
+        st.close()
+
+    def test_live_status_and_snapshot_progress(self):
+        from app.web import LiveStatus
+        write_file(self.media / "movies/状态片 (2020)/状态片 (2020).mkv")
+        base: dict = {}
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": [
+                    xunlei_row(name="状态片.chs.srt", simple_name="简体[SRT]状态片(2020)", url=base["url"] + "/xl/st.srt", languages=["简体"], duration=0, cid="LIVE1"),
+                ]}
+            if req["path"] == "/xl/st.srt":
+                return 200, {}, make_srt(["状态字幕"])
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        base["url"] = xl.url
+        cfg = self.make_cfg(SUBTITLE_PROVIDERS="xunlei")
+        http = http_client()
+        status = LiveStatus()
+        p = XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)
+        st = State(cfg.db_path).init()
+        stats = SyncEngine(cfg, [p], None, st, LOG, status=status).run()
+        self.assertEqual(stats.downloaded, 1)
+        snap = status.snapshot()
+        self.assertEqual(snap["phase"], "idle")
+        self.assertEqual((snap["total"], snap["processed"]), (1, 1))
+        self.assertEqual(snap["stats"]["downloaded"], 1)
+        self.assertIn("xunlei", snap["providers"])
+        self.assertFalse(snap["providers"]["xunlei"]["disabled"])
+        self.assertEqual(snap["last_error"], "")
+        media_file = self.media / "movies/状态片 (2020)/状态片 (2020).mkv"
+        self.assertTrue(media_file.with_name("状态片 (2020).zh-CN.srt").is_file())
+        media_row = st._db().execute("SELECT existing_langs, missing_langs FROM media WHERE path=?", (str(media_file),)).fetchone()
+        self.assertEqual(media_row[1], "")
+        self.assertIn("zh-cn", media_row[0].split(","))
         st.close()
 
     def test_primary_provider_tries_all_languages_before_fallback(self):

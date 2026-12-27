@@ -276,6 +276,36 @@ def normalize_emby_stream_language(stream: dict) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # 已经存在的同名字幕文件
 # ---------------------------------------------------------------------------
+def _parse_sidecar_entry(base: str, entry: str) -> Optional[tuple[set[str], bool]]:
+    """解析一个候选字幕文件名是否是该媒体的外挂字幕，返回 (语言 tokens, 是否无语言标记)。"""
+    name, ext = os.path.splitext(entry)
+    if ext.lower() not in SUBTITLE_EXTENSIONS:
+        return None
+    if name == base:
+        return set(), True
+    prefix = base + "."
+    if not name.startswith(prefix):
+        return None
+    tail = name[len(prefix):]
+    parts = [p for p in tail.split(".") if p]
+    lang_parts = [
+        p for p in parts
+        if p.lower() not in SUBTITLE_ROLE_TOKENS and not p.isdigit()
+    ]
+    if not lang_parts:
+        return set(), True
+    norm = normalize_existing_language("-".join(lang_parts))
+    if norm is None:
+        for p in lang_parts:
+            norm = normalize_existing_language(p)
+            if norm:
+                break
+    if norm:
+        return {norm}, False
+    # 有额外标记但完全无法识别语言（例如 chs&eng），视为“有字幕但语言未知”
+    return set(), True
+
+
 def detect_sidecar_subtitles(media_path: str, dir_entries: Iterable[str]) -> tuple[set[str], bool]:
     """扫描同目录文件名，找出与媒体同名的已有外挂字幕。
 
@@ -285,37 +315,35 @@ def detect_sidecar_subtitles(media_path: str, dir_entries: Iterable[str]) -> tup
     langs: set[str] = set()
     unlabeled = False
     base = os.path.splitext(os.path.basename(media_path))[0]
-    prefix = base + "."
     for entry in dir_entries:
-        name, ext = os.path.splitext(entry)
-        if ext.lower() not in SUBTITLE_EXTENSIONS:
+        parsed = _parse_sidecar_entry(base, entry)
+        if parsed is None:
             continue
-        if name == base:
-            unlabeled = True
-            continue
-        if not name.startswith(prefix):
-            continue
-        tail = name[len(prefix):]
-        parts = [p for p in tail.split(".") if p]
-        lang_parts = [
-            p for p in parts
-            if p.lower() not in SUBTITLE_ROLE_TOKENS and not p.isdigit()
-        ]
-        if not lang_parts:
-            unlabeled = True
-            continue
-        norm = normalize_existing_language("-".join(lang_parts))
-        if norm is None:
-            for p in lang_parts:
-                norm = normalize_existing_language(p)
-                if norm:
-                    break
-        if norm:
-            langs.add(norm)
-        else:
-            # 有额外标记但完全无法识别语言（例如 chs&eng），视为“有字幕但语言未知”
+        toks, is_unlabeled = parsed
+        langs |= toks
+        if is_unlabeled:
             unlabeled = True
     return langs, unlabeled
+
+
+def find_sidecar_file_for_language(media_path: str, dir_entries: Iterable[str], lang: str) -> Optional[str]:
+    """在同目录里找一条能满足目标语言的外挂字幕文件（返回完整路径）；找不到返回 None。
+
+    优先返回带语言标记且满足目标的文件；没有时再返回“无语言标记”的字幕（与缺失判定规则一致）。
+    """
+    base = os.path.splitext(os.path.basename(media_path))[0]
+    directory = os.path.dirname(media_path) or "."
+    unlabeled_file: Optional[str] = None
+    for entry in dir_entries:
+        parsed = _parse_sidecar_entry(base, entry)
+        if parsed is None:
+            continue
+        toks, is_unlabeled = parsed
+        if toks and existing_tokens_satisfy(lang, toks):
+            return os.path.join(directory, entry)
+        if is_unlabeled and unlabeled_file is None:
+            unlabeled_file = os.path.join(directory, entry)
+    return unlabeled_file
 
 
 # ---------------------------------------------------------------------------

@@ -51,6 +51,7 @@ class TestMain(unittest.TestCase):
             "XUNLEI_API_URL": self.srv.url + "/oracle/subtitle",
             "DB_PATH": str(self.tmp / "data" / "state.db"),
             "RUN_ONCE": "true",
+            "WEB_ENABLED": "false",
         }
         env.update(extra)
         return env
@@ -97,14 +98,29 @@ class TestMain(unittest.TestCase):
         self.assertIn("DRY-RUN", text)
         self.assertIn("[DRY-RUN] 缺失 [zh-cn] 新电影 (2021)", text)
         self.assertFalse(out_file.exists())
-        self.assertFalse((self.tmp / "data" / "state.db").exists())
+        # 启动后会在数据库创建设置表（页面配置用），但 dry-run 不写任何任务/媒体/下载数据
+        import sqlite3
+        con = sqlite3.connect(self.tmp / "data" / "state.db")
+        tables = sorted(r[0] for r in con.execute("select name from sqlite_master where type='table'"))
+        con.close()
+        self.assertEqual(tables, ["settings"])
         self.assertEqual([r for r in self.srv.requests if r["path"] == "/files/movie.chs.srt"], [])
 
-    def test_config_error_exit_code(self):
+    def test_invalid_config_exit_code(self):
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(buf):
+        env = {"WEB_ENABLED": "false", "LOG_LEVEL": "NOT_A_LEVEL", "DB_PATH": str(self.tmp / "bad.db")}
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(buf):
             self.assertEqual(main(["--once"]), 2)
         self.assertIn("配置错误", buf.getvalue())
+
+    def test_unconfigured_starts_waits_for_settings(self):
+        # 全新数据库 + 无任何媒体配置：不再直接报错退出，而是启动 Web 控制台等待在「设置」页配置
+        buf = io.StringIO()
+        env = {"WEB_ENABLED": "false", "RUN_ONCE": "true", "DB_PATH": str(self.tmp / "fresh" / "state.db")}
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(buf):
+            rc = main(["--once"])
+        self.assertEqual(rc, 0)
+        self.assertIn("没有找到可处理的媒体文件", buf.getvalue())
 
     def test_emby_failure_exit_code(self):
         media_file = self.media / "movies/测试电影 (2020)/测试电影 (2020).mkv"

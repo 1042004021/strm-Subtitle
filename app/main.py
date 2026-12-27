@@ -18,7 +18,10 @@ from .http import HttpClient
 from .models import ConfigError, EmbyError, RunStats
 from .providers import SubtitleProvider, create_providers
 from .scanner import apply_path_mapping
+from .settings import SettingsStore
 from .state import State
+from .watcher import LibraryWatcher
+from .web import LiveStatus, start_dashboard
 
 
 def setup_logging(level: str, stream=None) -> None:
@@ -51,7 +54,7 @@ def _close_providers(providers: list[SubtitleProvider]) -> None:
             pass
 
 
-def run_sync(cfg: Config, logger: logging.Logger) -> RunStats:
+def run_sync(cfg: Config, logger: logging.Logger, status: Optional[LiveStatus] = None) -> RunStats:
     """执行一轮同步。配置/网络等致命错误向上抛出，由调用方决定退出或等下轮重试。"""
     http = HttpClient(user_agent=USER_AGENT)
     providers = create_providers(cfg, http, logger)
@@ -62,7 +65,7 @@ def run_sync(cfg: Config, logger: logging.Logger) -> RunStats:
     if not cfg.dry_run:
         state = State(cfg.db_path).init()
     try:
-        engine = SyncEngine(cfg, providers, emby, state, logger)
+        engine = SyncEngine(cfg, providers, emby, state, logger, status=status)
         stats = engine.run()
         if cfg.dry_run:
             logger.info(
@@ -143,6 +146,17 @@ def run_check(cfg: Config, logger: logging.Logger) -> int:
     else:
         logger.info("未配置 EMBY_URL: 仅本地扫描 + 文件名解析（无法读取 Emby 内置/外挂字幕语言信息）")
 
+    logger.info(
+        "Web 控制台: %s（%s:%d，%s）",
+        "启用" if cfg.web_enabled else "关闭", cfg.web_host, cfg.web_port,
+        "Basic Auth 已启用" if cfg.web_password else "未启用登录保护",
+    )
+    logger.info(
+        "新片入库监听: %s",
+        f"启用（每 {cfg.watch_interval_seconds} 秒，{'; '.join(cfg.media_paths)}）" if cfg.watch_enabled and cfg.media_paths
+        else ("启用但未配置媒体目录" if cfg.watch_enabled else "关闭"),
+    )
+
     providers = create_providers(cfg, http, logger)
     if not providers:
         logger.error("没有可用的字幕源")
@@ -157,10 +171,24 @@ def run_check(cfg: Config, logger: logging.Logger) -> int:
     _close_providers(providers)
 
     if failed:
-        logger.error("自检未通过，请根据上面的错误检查 .env 配置与网络")
+        logger.error("自检未通过，请根据上面的错误检查设置与网络")
         return 1
     logger.info("自检全部通过")
     return 0
+
+
+def _idle_wait(stop: threading.Event, trigger: threading.Event, seconds: float, logger: logging.Logger) -> bool:
+    """常驻模式两轮之间的等待。返回 False 表示收到退出信号，True 表示该开始下一轮（倒计时到、手动触发、新片入库或设置已保存）。"""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not stop.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        if trigger.wait(min(remaining, 0.5)):
+            trigger.clear()
+            logger.info("收到立即同步请求（手动 / 新片入库 / 设置更新），开始下一轮")
+            return True
+    return False
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -169,44 +197,56 @@ def main(argv: Optional[list[str]] = None) -> int:
     logger = logging.getLogger("app")
 
     try:
-        cfg = Config.from_env(os.environ)
+        base_cfg = Config.from_env(os.environ)
     except ConfigError as e:
         logger.error("配置错误: %s", e)
         return 2
     if args.once:
-        cfg.run_once = True
+        base_cfg.run_once = True
     if args.dry_run:
-        cfg.dry_run = True
+        base_cfg.dry_run = True
     if args.verbose:
-        cfg.log_level = "DEBUG"
-    effective_level = "DEBUG" if args.verbose else ("INFO" if args.check else cfg.log_level)
+        base_cfg.log_level = "DEBUG"
+    effective_level = "DEBUG" if args.verbose else ("INFO" if args.check else base_cfg.log_level)
     setup_logging(effective_level)
 
-    if args.check:
-        return run_check(cfg, logger)
-
+    # 启动阶段不强制要求已配置媒体来源：可在 Web 控制台「设置」页配置并保存到数据库（保存后立即生效）
     try:
-        cfg.validate()
+        base_cfg.validate(require_source=False)
     except ConfigError as e:
         logger.error("配置错误: %s", e)
         return 2
+    store = SettingsStore(base_cfg.db_path, base_cfg, logger)
+
+    if args.check:
+        return run_check(store.get(), logger)
+
+    cfg = store.get()
     if cfg.assrt_api_base.lower().startswith("http://"):
-        logger.warning("ASSRT_API_BASE 使用 HTTP 明文传输，Token 可能被窃听，建议改用 HTTPS（https://api.assrt.net/v1）")
+        logger.warning("伪射手 API 地址使用 HTTP 明文传输，Token 可能被窃听，建议改用 HTTPS（https://api.assrt.net/v1）")
+
+    # Web 控制台（常驻模式全程运行；--once 模式仅在执行期间临时提供，便于观察进度）
+    status = LiveStatus()
+    dashboard = start_dashboard(store, status, logger) if cfg.web_enabled else None
 
     if cfg.run_once:
         try:
-            run_sync(cfg, logger)
-            return 0
-        except ConfigError as e:
-            logger.error("配置错误: %s", e)
-            return 2
-        except KeyboardInterrupt:
-            logger.warning("已中断")
-            return 130
-        except Exception as e:
-            logger.error("同步失败: %s", e)
-            logger.debug("异常详情", exc_info=True)
-            return 1
+            try:
+                run_sync(cfg, logger, status=status)
+                return 0
+            except ConfigError as e:
+                logger.error("配置错误: %s", e)
+                return 2
+            except KeyboardInterrupt:
+                logger.warning("已中断")
+                return 130
+            except Exception as e:
+                logger.error("同步失败: %s", e)
+                logger.debug("异常详情", exc_info=True)
+                return 1
+        finally:
+            if dashboard is not None:
+                dashboard.stop()
 
     # 常驻模式
     stop = threading.Event()
@@ -217,22 +257,71 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
-    logger.info("常驻模式启动: 每 %d 分钟同步一次", cfg.scan_interval_minutes)
-    while not stop.is_set():
-        started = time.monotonic()
-        try:
-            run_sync(cfg, logger)
-        except ConfigError as e:
-            logger.error("配置错误: %s", e)
-            return 2
-        except KeyboardInterrupt:
-            break
-        except Exception as e:
-            logger.error("本轮同步失败，将在下个周期重试: %s", e)
-            logger.debug("异常详情", exc_info=True)
-        elapsed = time.monotonic() - started
-        wait_s = max(0.0, cfg.scan_interval_minutes * 60.0 - elapsed)
-        if stop.wait(wait_s):
-            break
+
+    watcher: Optional[LibraryWatcher] = None
+    watcher_sig: Optional[tuple] = None
+    warned_unconfigured = False
+
+    def _sync_watcher(c: Config) -> None:
+        nonlocal watcher, watcher_sig
+        sig = (
+            bool(c.watch_enabled), int(c.watch_interval_seconds), bool(c.skip_sample_files),
+            tuple(sorted(os.path.abspath(os.path.expanduser(p)) for p in c.media_paths)),
+        )
+        if sig == watcher_sig:
+            return
+        if watcher is not None:
+            watcher.stop()
+            watcher = None
+        watcher_sig = sig
+        if c.watch_enabled:
+            if c.media_paths:
+                watcher = LibraryWatcher(c, status, logger, stop_event=stop)
+                watcher.start()
+            else:
+                logger.info("未配置媒体目录（MEDIA_PATHS），新片入库监听未启用；仅按定时同步（可在 Web 控制台「设置」页配置）")
+
+    try:
+        first_cfg = store.get()
+        logger.info(
+            "常驻模式启动: 定时同步每 %d 分钟；Web 控制台 %s",
+            first_cfg.scan_interval_minutes,
+            f"http://{first_cfg.web_host}:{first_cfg.web_port}" if first_cfg.web_enabled else "未启用",
+        )
+        while not stop.is_set():
+            cfg = store.get()
+            _sync_watcher(cfg)
+            if not cfg.is_configured():
+                if not warned_unconfigured:
+                    logger.warning("尚未完成配置：请打开 Web 控制台「设置」页填写 Emby/媒体目录与字幕源并保存；保存后会自动开始同步")
+                    warned_unconfigured = True
+                status.set_sleeping(None)
+                if not _idle_wait(stop, status.trigger_event, 3600.0, logger):
+                    break
+                continue
+            warned_unconfigured = False
+            started = time.monotonic()
+            try:
+                run_sync(cfg, logger, status=status)
+            except ConfigError as e:
+                logger.error("配置错误: %s", e)
+                return 2
+            except KeyboardInterrupt:
+                break
+            except Exception as e:
+                logger.error("本轮同步失败，将在下个周期重试: %s", e)
+                logger.debug("异常详情", exc_info=True)
+                status.set_error(str(e))
+            cfg = store.get()
+            elapsed = time.monotonic() - started
+            wait_s = max(0.0, cfg.scan_interval_minutes * 60.0 - elapsed)
+            status.set_sleeping(time.time() + wait_s)
+            if not _idle_wait(stop, status.trigger_event, wait_s, logger):
+                break
+    finally:
+        if watcher is not None:
+            watcher.stop()
+        if dashboard is not None:
+            dashboard.stop()
     logger.info("已退出")
     return 0

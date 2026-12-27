@@ -26,6 +26,7 @@ COPY --chown=app:app app ./app
 
 USER app
 VOLUME ["/data"]
+EXPOSE 8090
 
 # 默认常驻模式（按 SCAN_INTERVAL_MINUTES 循环）；可覆盖为：
 #   docker compose run --rm emby-subtitle python -m app --check
