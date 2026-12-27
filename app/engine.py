@@ -1,0 +1,459 @@
+"""字幕补全主流程：发现媒体 -> 判断缺失 -> 逐字幕源搜索/下载 -> 写入字幕与状态 -> 通知 Emby 刷新。"""
+from __future__ import annotations
+
+import logging
+import os
+import tempfile
+import time
+from typing import Callable, Optional
+
+from . import scanner
+from .config import Config
+from .emby import EmbyClient
+from .models import (
+    DownloadError,
+    DownloadedSubtitle,
+    EmbyError,
+    MediaItem,
+    ProviderAuthError,
+    QuotaExceededError,
+    RunStats,
+    SubtitleCandidate,
+    SubtitleProviderError,
+)
+from .naming import detect_sidecar_subtitles, existing_tokens_satisfy, parse_media_filename, subtitle_output_path
+from .providers.base import SubtitleProvider
+from .state import State
+from .subtitles import prepare_subtitle, resolve_ext
+
+MAX_DOWNLOAD_ATTEMPTS_PER_PROVIDER = 3
+PROGRESS_LOG_EVERY = 100
+
+
+class SyncEngine:
+    def __init__(
+        self,
+        config: Config,
+        providers: list[SubtitleProvider],
+        emby: Optional[EmbyClient],
+        state: Optional[State],
+        logger: logging.Logger,
+        *,
+        now_fn: Callable[[], float] = time.time,
+    ):
+        self.config = config
+        self.providers = providers
+        self.emby = emby
+        self.state = state
+        self.logger = logger
+        self._now = now_fn
+        self._disabled: set[str] = set()
+        self._dir_cache: dict[str, list[str]] = {}
+
+    # ------------------------------------------------------------------
+    def run(self) -> RunStats:
+        started = time.monotonic()
+        stats = RunStats()
+        self._disabled.clear()
+        self._dir_cache.clear()
+        cfg = self.config
+        self.logger.info(
+            "开始同步%s: 字幕源=%s，目标语言=%s，媒体目录=%s，Emby=%s",
+            "（DRY-RUN 只检查/搜索，不下载不写文件）" if cfg.dry_run else "",
+            ",".join(p.name for p in self.providers) or "无",
+            ",".join(cfg.subtitle_langs),
+            ";".join(cfg.media_paths) or "-",
+            cfg.emby_url or "未配置",
+        )
+        items = self._discover(stats)
+        stats.scanned_items = len(items)
+        if not items:
+            self.logger.warning("没有找到可处理的媒体文件")
+            stats.duration_s = time.monotonic() - started
+            return stats
+        self.logger.info("共 %d 个媒体文件待检查", len(items))
+
+        all_disabled_logged = False
+        for idx, item in enumerate(items, 1):
+            if idx % PROGRESS_LOG_EVERY == 0:
+                self.logger.info("进度: %d/%d（已下载 %d）", idx, len(items), stats.downloaded)
+            if not self.providers or self._all_disabled():
+                remaining = len(items) - idx + 1
+                stats.deferred += remaining
+                if not all_disabled_logged:
+                    self.logger.warning("所有字幕源均不可用，本轮剩余 %d 个条目留待下次运行", remaining)
+                    all_disabled_logged = True
+                break
+            self._process_item(item, stats)
+
+        self._refresh_emby(stats)
+        stats.duration_s = time.monotonic() - started
+        return stats
+
+    # ------------------------------------------------------------------
+    # 媒体发现
+    # ------------------------------------------------------------------
+    def _discover(self, stats: RunStats) -> list[MediaItem]:
+        cfg = self.config
+        local_files: list[str] = []
+        for raw_dir in cfg.media_paths:
+            d = os.path.abspath(os.path.expanduser(raw_dir))
+            if not os.path.isdir(d):
+                self.logger.warning("媒体目录不存在或不可访问，已跳过: %s", raw_dir)
+                continue
+            found = scanner.scan_media_dir(d, skip_sample_files=cfg.skip_sample_files)
+            self.logger.info("本地扫描 %s: 找到 %d 个视频/.strm 文件", d, len(found))
+            local_files.extend(found)
+        local_files = sorted(set(scanner.normalize_key(p) for p in local_files))
+
+        emby_records: list[MediaItem] = []
+        if self.emby is not None:
+            emby_records = self.emby.get_media_items(cfg.emby_libraries)
+            stats.emby_items = len(emby_records)
+            self.logger.info("Emby 媒体库返回 %d 个电影/剧集条目", len(emby_records))
+            for rec in emby_records:
+                rec.path = scanner.apply_path_mapping(rec.path, cfg.emby_path_mapping)
+
+        emby_by_key: dict[str, MediaItem] = {}
+        emby_by_real: dict[str, MediaItem] = {}
+        for rec in emby_records:
+            if not rec.path:
+                continue
+            k = scanner.normalize_key(rec.path)
+            emby_by_key.setdefault(k, rec)
+            try:
+                emby_by_real.setdefault(os.path.realpath(rec.path), rec)
+            except OSError:
+                pass
+
+        items: list[MediaItem] = []
+        seen_keys: set[str] = set()
+        seen_real: set[str] = set()
+        matched_emby: set[int] = set()
+
+        for p in local_files:
+            k = scanner.normalize_key(p)
+            if k in seen_keys:
+                continue
+            real = os.path.realpath(p)
+            if real in seen_real:
+                continue
+            rec = emby_by_key.get(k) or emby_by_real.get(real)
+            if rec is not None:
+                rec.path = p
+                self._fill_missing(rec)
+                matched_emby.add(id(rec))
+                item = rec
+            else:
+                parsed = parse_media_filename(p)
+                item = MediaItem(
+                    path=p,
+                    kind=parsed.kind,
+                    title=parsed.title,
+                    year=parsed.year,
+                    season=parsed.season,
+                    episode=parsed.episode,
+                    meta_source="local",
+                )
+            seen_keys.add(k)
+            seen_real.add(real)
+            items.append(item)
+
+        # Emby 有、但不在本地扫描结果中的条目（路径映射后文件确实存在时也处理）
+        missing_local: list[str] = []
+        extras: list[MediaItem] = []
+        for rec in emby_records:
+            if id(rec) in matched_emby or not rec.path:
+                continue
+            k = scanner.normalize_key(rec.path)
+            if k in seen_keys:
+                continue
+            real = os.path.realpath(rec.path)
+            if real in seen_real:
+                continue
+            if os.path.isfile(rec.path):
+                self._fill_missing(rec)
+                seen_keys.add(k)
+                seen_real.add(real)
+                extras.append(rec)
+            else:
+                missing_local.append(rec.path)
+        extras.sort(key=lambda it: it.path)
+        items.extend(extras)
+
+        if missing_local:
+            stats.skipped_missing_file += len(missing_local)
+            if not cfg.media_paths:
+                for p in missing_local[:3]:
+                    self.logger.warning(
+                        "Emby 中的文件在本地不存在: %s（请检查媒体卷挂载路径，或用 EMBY_PATH_MAPPING 做路径映射）", p
+                    )
+                if len(missing_local) > 3:
+                    self.logger.warning("... 共 %d 个 Emby 条目在本机找不到对应文件", len(missing_local))
+            else:
+                self.logger.debug("Emby 中有 %d 个条目在本机找不到对应文件（已启用本地扫描模式，忽略）", len(missing_local))
+        return items
+
+    @staticmethod
+    def _fill_missing(item: MediaItem) -> None:
+        parsed = parse_media_filename(item.path)
+        if not item.title:
+            item.title = parsed.title
+        if item.kind == "episode":
+            if item.season is None:
+                item.season = parsed.season
+            if item.episode is None:
+                item.episode = parsed.episode
+        if item.year is None:
+            item.year = parsed.year
+
+    # ------------------------------------------------------------------
+    # 单条目处理
+    # ------------------------------------------------------------------
+    def _list_dir(self, dirname: str) -> list[str]:
+        if dirname not in self._dir_cache:
+            try:
+                self._dir_cache[dirname] = os.listdir(dirname)
+            except OSError:
+                self._dir_cache[dirname] = []
+        return self._dir_cache[dirname]
+
+    def _process_item(self, item: MediaItem, stats: RunStats) -> None:
+        cfg = self.config
+        if not item.title or (item.kind == "episode" and (item.season is None or item.episode is None)):
+            stats.skipped_invalid += 1
+            self.logger.debug("媒体元数据不完整，跳过: %s", item.path)
+            return
+
+        dirname = os.path.dirname(item.path) or "."
+        side_langs, side_unlabeled = detect_sidecar_subtitles(item.path, self._list_dir(dirname))
+        existing = set(item.emby_existing) | side_langs
+        unlabeled = bool(item.emby_unlabeled or side_unlabeled)
+
+        missing: list[str] = []
+        for lang in cfg.subtitle_langs:
+            if existing_tokens_satisfy(lang, existing):
+                continue
+            if unlabeled and not cfg.ignore_unlabeled_subtitles:
+                continue
+            missing.append(lang)
+        if not missing:
+            stats.skipped_existing += 1
+            self.logger.debug("已有字幕，跳过: %s（已有语言: %s）", item.path, ",".join(sorted(existing)) or "无标记")
+            return
+
+        stats.missing_items += 1
+        if cfg.dry_run:
+            self._dry_run_item(item, missing, stats)
+            return
+
+        done = 0
+        for lang in missing:
+            if done >= cfg.max_subs_per_item or self._all_disabled():
+                break
+            now = self._now()
+            if self.state is not None and not self.state.should_attempt(
+                item.path,
+                lang,
+                now,
+                no_result_age_s=cfg.retry_no_result_hours * 3600.0,
+                failed_age_s=cfg.retry_failed_minutes * 60.0,
+            ):
+                stats.retry_later += 1
+                self.logger.debug("处于重试等待期，跳过 [%s] %s", lang, item.path)
+                continue
+            outcome = self._attempt_language(item, lang, stats, now)
+            if outcome == "downloaded":
+                done += 1
+
+    def _all_disabled(self) -> bool:
+        return bool(self.providers) and all(p.name in self._disabled for p in self.providers)
+
+    def _disable_provider(self, name: str, error: Exception, stats: RunStats, *, auth: bool) -> None:
+        if name in self._disabled:
+            return
+        self._disabled.add(name)
+        stats.provider_errors += 1
+        if auth:
+            self.logger.error("字幕源 %s 已停用（本轮不再使用）：%s", name, error)
+        else:
+            self.logger.warning("字幕源 %s 已停用（本轮不再使用）：%s", name, error)
+
+    # ------------------------------------------------------------------
+    def _dry_run_item(self, item: MediaItem, missing: list[str], stats: RunStats) -> None:
+        simulated = 0
+        for lang in missing:
+            if simulated >= self.config.max_subs_per_item or self._all_disabled():
+                break
+            found: Optional[SubtitleCandidate] = None
+            found_provider: Optional[SubtitleProvider] = None
+            for provider in self.providers:
+                if provider.name in self._disabled:
+                    continue
+                try:
+                    candidates = provider.search(item, lang)
+                except QuotaExceededError as e:
+                    self._disable_provider(provider.name, e, stats, auth=False)
+                    continue
+                except ProviderAuthError as e:
+                    self._disable_provider(provider.name, e, stats, auth=True)
+                    continue
+                except SubtitleProviderError as e:
+                    stats.failed += 1
+                    self.logger.warning("字幕源 %s 搜索失败 [%s] %s: %s", provider.name, lang, item.label, e)
+                    continue
+                if candidates:
+                    found = candidates[0]
+                    found_provider = provider
+                    break
+            if found is not None and found_provider is not None:
+                stats.would_download += 1
+                simulated += 1
+                self.logger.info(
+                    "[DRY-RUN] 缺失 [%s] %s -> 可下载: %s（%s，格式 %s，评分 %.1f）",
+                    lang, item.label, (found.title or found.release or found.candidate_id)[:80],
+                    found_provider.name, found.format or "?", found.score,
+                )
+            else:
+                stats.no_result += 1
+                self.logger.info("[DRY-RUN] 缺失但未找到字幕 [%s] %s", lang, item.label)
+
+    def _attempt_language(self, item: MediaItem, lang: str, stats: RunStats, now: float) -> str:
+        saw_clean_no_result = False
+        had_error = False
+        skipped = False
+        last_error: Optional[Exception] = None
+        last_provider = ""
+
+        for provider in self.providers:
+            if provider.name in self._disabled:
+                # 有字幕源本轮被停用（配额/认证）时，即使其他源无结果也不能记 no_result，
+                # 否则会白白错过半小时~24 小时的补抓机会
+                skipped = True
+                continue
+            last_provider = provider.name
+            try:
+                candidates = provider.search(item, lang)
+            except QuotaExceededError as e:
+                self._disable_provider(provider.name, e, stats, auth=False)
+                skipped = True
+                continue
+            except ProviderAuthError as e:
+                self._disable_provider(provider.name, e, stats, auth=True)
+                skipped = True
+                continue
+            except SubtitleProviderError as e:
+                had_error = True
+                last_error = e
+                self.logger.warning("字幕源 %s 搜索失败 [%s] %s: %s", provider.name, lang, item.label, e)
+                continue
+
+            if not candidates:
+                saw_clean_no_result = True
+                continue
+
+            for cand in candidates[:MAX_DOWNLOAD_ATTEMPTS_PER_PROVIDER]:
+                try:
+                    downloaded = provider.download(cand)
+                    out_path = self._save_subtitle(item, lang, downloaded, cand)
+                except QuotaExceededError as e:
+                    self._disable_provider(provider.name, e, stats, auth=False)
+                    skipped = True
+                    break
+                except ProviderAuthError as e:
+                    self._disable_provider(provider.name, e, stats, auth=True)
+                    skipped = True
+                    break
+                except DownloadError as e:
+                    had_error = True
+                    last_error = e
+                    self.logger.warning(
+                        "字幕源 %s 下载候选失败 [%s] %s（%s）: %s",
+                        provider.name, lang, item.label, (cand.title or cand.candidate_id)[:80], e,
+                    )
+                    continue
+                except OSError as e:
+                    had_error = True
+                    last_error = e
+                    self.logger.warning("写入字幕文件失败 [%s] %s: %s", lang, item.label, e)
+                    continue
+
+                size = 0
+                try:
+                    size = os.path.getsize(out_path)
+                except OSError:
+                    pass
+                if self.state is not None:
+                    self.state.record_downloaded(
+                        item.path, lang, now,
+                        subtitle_path=out_path,
+                        provider=provider.name,
+                        source_id=cand.candidate_id,
+                        release=cand.release or cand.title,
+                        size=size,
+                    )
+                stats.downloaded += 1
+                self.logger.info(
+                    "已下载字幕 [%s] %s <- %s | %s | %.1f KB -> %s",
+                    lang, item.label, provider.name, (cand.title or cand.release or cand.candidate_id)[:80],
+                    size / 1024.0, out_path,
+                )
+                return "downloaded"
+            # 该字幕源未成功：若因配额/认证被停用则尝试下一个字幕源；否则也继续尝试下一个字幕源
+
+        if had_error:
+            err = str(last_error) if last_error else "所有候选均下载失败"
+            if self.state is not None:
+                self.state.record_failed(item.path, lang, now, provider=last_provider, error=err)
+            stats.failed += 1
+            self.logger.warning("获取字幕失败 [%s] %s: %s", lang, item.label, err)
+            return "failed"
+        if skipped or not saw_clean_no_result:
+            stats.deferred += 1
+            self.logger.debug("字幕源暂不可用或受限，稍后重试 [%s] %s", lang, item.label)
+            return "deferred"
+        if self.state is not None:
+            self.state.record_no_result(item.path, lang, now, provider=last_provider)
+        stats.no_result += 1
+        self.logger.info("未找到字幕 [%s] %s", lang, item.label)
+        return "no_result"
+
+    # ------------------------------------------------------------------
+    def _save_subtitle(self, item: MediaItem, lang: str, downloaded: DownloadedSubtitle, cand: SubtitleCandidate) -> str:
+        ext = resolve_ext(candidate_format=cand.format, downloaded_ext=downloaded.ext, file_name=downloaded.file_name)
+        out_path = subtitle_output_path(item.path, lang, ext)
+        if os.path.exists(out_path):
+            # 已有同名目标字幕（例如其他进程刚写入）：不覆盖
+            self.logger.info("目标字幕文件已存在，未覆盖: %s", out_path)
+            return out_path
+        data = prepare_subtitle(downloaded.content, ext)
+        self._atomic_write(out_path, data)
+        return out_path
+
+    @staticmethod
+    def _atomic_write(path: str, data: bytes) -> None:
+        directory = os.path.dirname(path) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".emsub-", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _refresh_emby(self, stats: RunStats) -> None:
+        cfg = self.config
+        if stats.downloaded <= 0 or self.emby is None or not cfg.emby_refresh or cfg.dry_run:
+            return
+        try:
+            self.emby.refresh_library()
+            self.logger.info("已通知 Emby 刷新媒体库")
+        except EmbyError as e:
+            self.logger.warning("通知 Emby 刷新媒体库失败: %s", e)

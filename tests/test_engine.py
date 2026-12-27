@@ -1,0 +1,738 @@
+"""Emby 客户端与同步引擎集成测试（全部使用本地假服务，不访问外网）。"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.config import Config
+from app.emby import EmbyClient
+from app.engine import SyncEngine
+from app.http import HttpClient
+from app.models import EmbyError
+from app.providers.assrt import AssrtProvider
+from app.providers.xunlei import XunleiProvider
+from app.state import State
+from tests.helpers import FakeHttpServer, make_srt, xunlei_row
+
+LOG = logging.getLogger("test.engine")
+LOG.addHandler(logging.NullHandler())
+LOG.propagate = False
+RUNTIME_TICKS = 10_000_000
+
+
+def write_file(path: Path, content: bytes | str = b"x") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, str):
+        content = content.encode("utf-8")
+    path.write_bytes(content)
+
+
+def http_client() -> HttpClient:
+    return HttpClient(sleep=lambda s: None, backoff=0)
+
+
+def make_emby_server(state: dict, movies: list[dict], episodes: list[dict], series: list[dict], page_size: int | None = None):
+    """构造假 Emby 服务。state 用于记录 refresh 次数，可设置 state['token']。"""
+    state.setdefault("refresh", 0)
+    token = state.get("token", "EMBYKEY")
+
+    def handler(req):
+        if req["headers"].get("x-emby-token") != token:
+            return 401, {}, {"error": "unauthorized"}
+        path = req["path"]
+        if path == "/emby/Library/VirtualFolders":
+            return 200, {}, [
+                {"Name": "电影", "ItemId": "lib-movies", "CollectionType": "movies", "Locations": ["/emby-media/movies"]},
+                {"Name": "剧集", "ItemId": "lib-tv", "CollectionType": "tvshows", "Locations": ["/emby-media/tv"]},
+                {"Name": "音乐", "ItemId": "lib-music", "CollectionType": "music", "Locations": ["/emby-media/music"]},
+            ]
+        if path == "/emby/Library/Refresh" and req["method"] == "POST":
+            state["refresh"] += 1
+            return 204, {}, b""
+        if path == "/emby/Items":
+            types = req["params"].get("IncludeItemTypes", "")
+            parent = req["params"].get("ParentId")
+            if types == "Series":
+                dataset = series
+            elif parent == "lib-movies":
+                dataset = movies
+            elif parent == "lib-tv":
+                dataset = episodes
+            elif parent is None:
+                dataset = movies + episodes
+            else:
+                dataset = []
+            start = int(req["params"].get("StartIndex", 0))
+            if page_size:
+                page = dataset[start:start + page_size]
+            else:
+                page = dataset[start:]
+            return 200, {}, {"Items": page, "TotalRecordCount": len(dataset)}
+        return 404, {}, {"error": "not found"}
+
+    return FakeHttpServer(handler)
+
+
+def movie_raw(item_id: str, name: str, path: str, year: int, runtime_s: float, *, original: str | None = None, streams: list[dict] | None = None) -> dict:
+    return {
+        "Id": item_id, "Name": name, "Type": "Movie", "Path": path, "ProductionYear": year,
+        "RunTimeTicks": int(runtime_s * RUNTIME_TICKS), "OriginalTitle": original or name,
+        "ProviderIds": {"Tmdb": "27205", "Imdb": "tt1375666"},
+        "MediaSources": [{"Path": path, "MediaStreams": streams or []}],
+    }
+
+
+def episode_raw(item_id: str, series_name: str, series_id: str, path: str, season: int, ep: int, runtime_s: float, *, streams: list[dict] | None = None) -> dict:
+    return {
+        "Id": item_id, "Name": f"Episode {ep}", "Type": "Episode", "Path": path,
+        "SeriesName": series_name, "SeriesId": series_id, "ParentIndexNumber": season, "IndexNumber": ep,
+        "RunTimeTicks": int(runtime_s * RUNTIME_TICKS),
+        "MediaSources": [{"Path": path, "MediaStreams": streams or []}],
+        "MediaStreams": streams or [],
+    }
+
+
+def make_xunlei_handler(base: dict, routes):
+    """routes: 函数(name) -> 行列表 或 None；路径 /xl/* 由 routes 里的 dict 处理。"""
+    def handler(req):
+        if req["path"] == "/oracle/subtitle":
+            name = req["params"].get("name", "")
+            rows = routes(name)
+            return 200, {}, {"code": 0, "result": "ok", "data": rows or []}
+        return 404, {}, "not found"
+    return handler
+
+
+class EngineCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="emsub-test-")
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.media = self.tmp / "media"
+        self.media.mkdir(parents=True)
+        self.servers: list[FakeHttpServer] = []
+
+    def add_server(self, handler) -> FakeHttpServer:
+        srv = handler if isinstance(handler, FakeHttpServer) else FakeHttpServer(handler)
+        self.servers.append(srv)
+        self.addCleanup(srv.stop)
+        return srv
+
+    def make_cfg(self, **extra) -> Config:
+        env = {
+            "MEDIA_PATHS": str(self.media),
+            "SUBTITLE_LANGS": "zh-cn",
+            "SUBTITLE_PROVIDERS": "xunlei,assrt",
+            "ASSRT_TOKEN": "tok-test",
+            "DB_PATH": str(self.tmp / "data" / "state.db"),
+            "RUN_ONCE": "true",
+            "LOG_LEVEL": "DEBUG",
+        }
+        env.update({k: str(v) for k, v in extra.items()})
+        cfg = Config.from_env(env)
+        return cfg
+
+    def make_engine(self, cfg, providers, emby=None, state=None, now_fn=None):
+        kwargs = {}
+        if now_fn is not None:
+            kwargs["now_fn"] = now_fn
+        return SyncEngine(cfg, providers, emby, state, LOG, **kwargs)
+
+
+class TestFullSync(EngineCase):
+    def test_full_sync_with_emby_and_xunlei(self):
+        # ---- 本地媒体文件 ----
+        write_file(self.media / "movies/Inception (2010)/Inception (2010).strm", "http://example.invalid/inc.mkv")
+        write_file(self.media / "movies/流浪地球 (2019)/流浪地球 (2019).mkv")
+        write_file(self.media / "movies/流浪地球 (2019)/流浪地球 (2019).zh-CN.srt", b"existing-wandering")
+        write_file(self.media / "movies/The Matrix (1999)/The Matrix (1999).strm", "http://example.invalid/matrix.mkv")
+        write_file(self.media / "tv/Breaking Bad/Season 1/Breaking Bad.S01E02.1080p.mkv")
+        write_file(self.media / "tv/Breaking Bad/Season 1/Breaking Bad.S01E03.1080p.mkv")
+        write_file(self.media / "tv/Breaking Bad/Season 1/Breaking Bad.S01E03.1080p.zh-CN.srt", b"existing-e3")
+        write_file(self.media / "movies/Arrival (2016)/Arrival (2016).mkv")
+
+        # ---- 假 Emby ----
+        emby_state: dict = {}
+        movies = [
+            movie_raw("m1", "Inception", "/emby-media/movies/Inception (2010)/Inception (2010).strm", 2010, 8462.776),
+            movie_raw("m2", "流浪地球", "/emby-media/movies/流浪地球 (2019)/流浪地球 (2019).mkv", 2019, 7200, original="The Wandering Earth"),
+            movie_raw("m3", "The Matrix", "/emby-media/movies/The Matrix (1999)/The Matrix (1999).strm", 1999, 8160, streams=[
+                {"Type": "Subtitle", "Language": "zho", "DisplayLanguage": "Chinese (Simplified)", "IsExternal": True},
+            ]),
+        ]
+        episodes = [
+            episode_raw("e1", "Breaking Bad", "series-bb", "/emby-media/tv/Breaking Bad/Season 1/Breaking Bad.S01E02.1080p.mkv", 1, 2, 2787.089),
+            episode_raw("e2", "Breaking Bad", "series-bb", "/emby-media/tv/Breaking Bad/Season 1/Breaking Bad.S01E03.1080p.mkv", 1, 3, 2787.089),
+        ]
+        series = [{"Id": "series-bb", "Name": "Breaking Bad", "OriginalTitle": "Breaking Bad", "ProviderIds": {"Tvdb": "81189"}}]
+        emby_srv = self.add_server(make_emby_server(emby_state, movies, episodes, series, page_size=1))
+
+        # ---- 假迅雷 ----
+        xl_base: dict = {}
+
+        def xl_routes(name: str):
+            low = name.lower()
+            if "inception" in low:
+                return [
+                    xunlei_row(name="盗梦空间.srt", simple_name="简体[SRT]盗梦空间", url=xl_base["url"] + "/xl/inc-zh.srt", languages=["简体"], duration=8462776, cid="I1"),
+                    xunlei_row(name="Inception.cht.srt", simple_name="繁体[SRT]盗梦空间(2010)", url=xl_base["url"] + "/xl/inc-tw.srt", languages=["繁体"], duration=8462776, cid="I2"),
+                    xunlei_row(name="Inception.jy.ass", simple_name="简英[ASS]盗梦空间(2010)", url=xl_base["url"] + "/xl/inc-jy.ass", ext="ass", languages=["简体&英语"], duration=8462776, cid="I3"),
+                    xunlei_row(name="trailer.srt", simple_name="简体[SRT]盗梦空间花絮(2010)", url=xl_base["url"] + "/xl/trailer.srt", languages=["简体"], duration=2800836, cid="I4"),
+                ]
+            if "breaking bad" in low:
+                return [
+                    xunlei_row(name="bb.s01e02.chs.srt", simple_name="简体[SRT]绝命毒师S01E02", url=xl_base["url"] + "/xl/bb-e2.srt", languages=["简体"], duration=2787089, cid="B1"),
+                    xunlei_row(name="bb.s01e03.chs.srt", simple_name="简体[SRT]绝命毒师S01E03", url=xl_base["url"] + "/xl/bb-e3.srt", languages=["简体"], duration=2787089, cid="B2"),
+                ]
+            if "arrival" in low:
+                return [
+                    xunlei_row(name="Arrival.2016.chs.srt", simple_name="简体[SRT]降临(2016)", url=xl_base["url"] + "/xl/arrival-zh.srt", languages=["简体"], duration=6960000, cid="A1"),
+                ]
+            if "wandering" in low or "流浪地球" in low:
+                return [xunlei_row(name="w.srt", simple_name="简体[SRT]流浪地球(2019)", url=xl_base["url"] + "/xl/w.srt", languages=["简体"], duration=7200000, cid="W1")]
+            if "matrix" in low:
+                return [xunlei_row(name="m.srt", simple_name="简体[SRT]黑客帝国(1999)", url=xl_base["url"] + "/xl/m.srt", languages=["简体"], duration=8160000, cid="M1")]
+            return []
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "result": "ok", "data": xl_routes(req["params"].get("name", ""))}
+            if req["path"] == "/xl/inc-zh.srt":
+                return 200, {}, make_srt(["中文字幕盗梦空间"], encoding="gbk")
+            if req["path"] == "/xl/inc-tw.srt":
+                return 200, {}, make_srt(["繁體字幕"], encoding="gbk")
+            if req["path"] == "/xl/inc-jy.ass":
+                return 200, {}, ("[Script Info]\nTitle: t\n\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,简英\n").encode("utf-8")
+            if req["path"] == "/xl/bb-e2.srt":
+                return 200, {}, make_srt(["第二集中文字幕"], encoding="gbk")
+            if req["path"] == "/xl/bb-e3.srt":
+                return 200, {}, make_srt(["第三集"], encoding="gbk")
+            if req["path"] == "/xl/arrival-zh.srt":
+                return 200, {}, make_srt(["降临中文字幕"], encoding="gbk")
+            if req["path"] == "/xl/trailer.srt":
+                return 200, {}, make_srt(["花絮"], encoding="gbk")
+            return 404, {}, "not found"
+
+        xl_srv = self.add_server(xl_handler)
+        xl_base["url"] = xl_srv.url
+
+        assrt_srv = self.add_server(lambda req: (500, {}, {"status": 500, "errmsg": "should not be called"}))
+
+        cfg = self.make_cfg(
+            EMBY_URL=emby_srv.url, EMBY_API_KEY="EMBYKEY",
+            EMBY_PATH_MAPPING=f"/emby-media={self.media}",
+            ASSRT_API_BASE=f"{assrt_srv.url}/v1",
+            EMBY_REFRESH="true",
+        )
+        cfg.validate()
+        http = http_client()
+        providers = [
+            XunleiProvider(http, LOG, api_url=xl_srv.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance),
+            AssrtProvider("tok-test", http, LOG, api_base=assrt_srv.url + "/v1", requests_per_minute=0),
+        ]
+        emby = EmbyClient(cfg.emby_url, cfg.emby_api_key, http, LOG)
+        state = State(cfg.db_path).init()
+        engine = self.make_engine(cfg, providers, emby, state)
+        stats = engine.run()
+
+        # ---- 统计 ----
+        self.assertEqual(stats.scanned_items, 6)
+        self.assertEqual(stats.skipped_existing, 3)  # 流浪地球、Matrix、S01E03
+        self.assertEqual(stats.missing_items, 3)
+        self.assertEqual(stats.downloaded, 3)
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(stats.no_result, 0)
+        self.assertEqual(stats.deferred, 0)
+        self.assertEqual(stats.retry_later, 0)
+        self.assertEqual(stats.skipped_missing_file, 0)
+        self.assertEqual(stats.emby_items, 5)
+
+        # ---- 输出文件 ----
+        inc = self.media / "movies/Inception (2010)/Inception (2010).zh-CN.srt"
+        self.assertTrue(inc.is_file())
+        text = inc.read_text(encoding="utf-8")
+        self.assertIn("中文字幕盗梦空间", text)
+        self.assertIn("-->", text)
+        self.assertFalse((self.media / "movies/Inception (2010)/Inception (2010).zh-TW.srt").exists())
+        self.assertFalse((self.media / "movies/Inception (2010)/Inception (2010).zh-CN.ass").exists())
+
+        bb = self.media / "tv/Breaking Bad/Season 1/Breaking Bad.S01E02.1080p.zh-CN.srt"
+        self.assertTrue(bb.is_file())
+        self.assertIn("第二集中文字幕", bb.read_text(encoding="utf-8"))
+
+        arrival = self.media / "movies/Arrival (2016)/Arrival (2016).zh-CN.srt"
+        self.assertTrue(arrival.is_file())
+        self.assertIn("降临中文字幕", arrival.read_text(encoding="utf-8"))
+
+        # 已有字幕不被覆盖
+        self.assertEqual((self.media / "movies/流浪地球 (2019)/流浪地球 (2019).zh-CN.srt").read_bytes(), b"existing-wandering")
+        self.assertEqual((self.media / "tv/Breaking Bad/Season 1/Breaking Bad.S01E03.1080p.zh-CN.srt").read_bytes(), b"existing-e3")
+        self.assertFalse((self.media / "movies/The Matrix (1999)/The Matrix (1999).zh-CN.srt").exists())
+        self.assertEqual(sorted(p.name for p in (self.media / "movies/The Matrix (1999)").iterdir()), ["The Matrix (1999).strm"])
+
+        # ---- Emby 交互 ----
+        self.assertEqual(emby_state["refresh"], 1)
+        item_reqs = emby_srv.requests_for("/emby/Items")
+        self.assertTrue(all(r["headers"].get("x-emby-token") == "EMBYKEY" for r in item_reqs))
+        self.assertEqual([r for r in item_reqs if r["params"].get("ParentId") == "lib-music"], [])
+        movie_reqs = [r for r in item_reqs if r["params"].get("ParentId") == "lib-movies" and r["params"].get("IncludeItemTypes") == "Movie,Episode"]
+        self.assertEqual(sorted(int(r["params"]["StartIndex"]) for r in movie_reqs), [0, 1, 2])
+        ep_reqs = [r for r in item_reqs if r["params"].get("ParentId") == "lib-tv" and r["params"].get("IncludeItemTypes") == "Movie,Episode"]
+        self.assertEqual(sorted(int(r["params"]["StartIndex"]) for r in ep_reqs), [0, 1])
+        series_reqs = [r for r in item_reqs if r["params"].get("IncludeItemTypes") == "Series"]
+        self.assertEqual(len(series_reqs), 1)
+        movies_req_fields = movie_reqs[0]["params"].get("Fields", "")
+        self.assertIn("MediaStreams", movies_req_fields)
+        self.assertIn("RunTimeTicks", movies_req_fields)
+
+        # ---- 迅雷 / 伪射手 请求 ----
+        xl_names = [r["params"].get("name") for r in xl_srv.requests_for("/oracle/subtitle")]
+        self.assertEqual(xl_names, ["Arrival (2016).mkv", "Inception (2010).strm", "Breaking Bad.S01E02.1080p.mkv"])
+        self.assertEqual(assrt_srv.requests, [])
+        self.assertEqual(stats.provider_errors, 0)
+
+        # ---- 状态库 ----
+        totals = state.totals()
+        self.assertEqual(totals["downloads"], 3)
+        self.assertEqual(totals["attempts"], 3)
+        strm_path = str(inc.with_suffix("").with_suffix(".strm"))
+        row = state._db().execute(
+            "SELECT a.language, a.provider, d.source_id, a.status FROM attempts a JOIN downloads d "
+            "ON d.media_path=a.media_path AND d.language=a.language WHERE a.media_path=?",
+            (strm_path,),
+        ).fetchone()
+        self.assertEqual(tuple(row), ("zh-cn", "xunlei", "I1", "downloaded"))
+        dl_row = state._db().execute(
+            "SELECT provider, source_id, size_bytes, subtitle_path FROM downloads WHERE media_path=?", (strm_path,)
+        ).fetchone()
+        self.assertEqual((dl_row[0], dl_row[1]), ("xunlei", "I1"))
+        self.assertGreater(dl_row[2], 10)
+        self.assertTrue(dl_row[3].endswith("Inception (2010).zh-CN.srt"))
+        state.close()
+
+        # ---- 第二轮：全部跳过、不再请求迅雷/伪射手、不再刷新 Emby ----
+        xl_count = len(xl_srv.requests)
+        providers2 = [
+            XunleiProvider(http, LOG, api_url=xl_srv.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance),
+            AssrtProvider("tok-test", http, LOG, api_base=assrt_srv.url + "/v1", requests_per_minute=0),
+        ]
+        state2 = State(cfg.db_path).init()
+        engine2 = self.make_engine(cfg, providers2, EmbyClient(cfg.emby_url, cfg.emby_api_key, http, LOG), state2)
+        stats2 = engine2.run()
+        self.assertEqual(stats2.scanned_items, 6)
+        self.assertEqual(stats2.skipped_existing, 6)
+        self.assertEqual(stats2.missing_items, 0)
+        self.assertEqual(stats2.downloaded, 0)
+        self.assertEqual(len(xl_srv.requests), xl_count)
+        self.assertEqual(assrt_srv.requests, [])
+        self.assertEqual(emby_state["refresh"], 1)
+        state2.close()
+
+
+class TestEngineModes(EngineCase):
+    def test_dry_run_no_writes(self):
+        write_file(self.media / "movies/Dune (2021)/Dune (2021).strm", "http://example.invalid/dune.mkv")
+        base: dict = {}
+
+        def handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": [
+                    xunlei_row(name="Dune.chs.srt", simple_name="简体[SRT]沙丘(2021)", url=base["url"] + "/xl/dune.srt", languages=["简体"], duration=0, cid="D1"),
+                ]}
+            if req["path"] == "/xl/dune.srt":
+                return 200, {}, make_srt(["沙丘"])
+            return 404, {}, "not found"
+
+        xl = self.add_server(handler)
+        base["url"] = xl.url
+        cfg = self.make_cfg(DRY_RUN="true", SUBTITLE_PROVIDERS="xunlei")
+        http = http_client()
+        p = XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)
+        engine = self.make_engine(cfg, [p], None, None)
+        stats = engine.run()
+        self.assertEqual(stats.missing_items, 1)
+        self.assertEqual(stats.would_download, 1)
+        self.assertEqual(stats.downloaded, 0)
+        self.assertFalse((self.media / "movies/Dune (2021)/Dune (2021).zh-CN.srt").exists())
+        self.assertFalse((self.tmp / "data" / "state.db").exists())
+        self.assertEqual(len(xl.requests_for("/oracle/subtitle")), 1)
+        self.assertEqual(xl.requests_for("/xl/dune.srt"), [])
+
+    def test_assrt_fallback_after_xunlei_download_failure(self):
+        media_file = self.media / "movies/Dune (2021)/Dune (2021).strm"
+        write_file(media_file, "http://example.invalid/dune.mkv")
+        xl_base: dict = {}
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                name = req["params"].get("name", "").lower()
+                if "dune" in name:
+                    return 200, {}, {"code": 0, "data": [
+                        xunlei_row(name="Dune.chs.srt", simple_name="简体[SRT]沙丘(2021)", url=xl_base["url"] + "/xl/missing.srt", languages=["简体"], duration=0, cid="D1"),
+                    ]}
+                return 200, {}, {"code": 0, "data": []}
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        xl_base["url"] = xl.url
+
+        ar_base: dict = {}
+
+        def ar_handler(req):
+            path = req["path"]
+            if path == "/v1/sub/search":
+                q = req["params"].get("q")
+                if q == "Dune 2021":
+                    return 200, {}, {"status": 0, "sub": {"subs": []}}
+                if q == "Dune":
+                    return 200, {}, {"status": 0, "sub": {"subs": [{
+                        "id": 9001, "native_name": "沙丘 Dune 2021", "videoname": "Dune.2021.1080p.BluRay",
+                        "subtype": "Subrip(srt)", "vote_score": 20,
+                        "lang": {"desc": "简体 双语", "langlist": {"langchs": True, "langdou": True}},
+                    }]}}
+                return 200, {}, {"status": 0, "sub": {"subs": []}}
+            if path == "/v1/sub/detail":
+                return 200, {}, {"status": 0, "sub": {"subs": [{
+                    "id": 9001, "filename": "Dune.2021.zip", "url": ar_base["url"] + "/arch/dune.zip",
+                    "filelist": [{"f": "Dune.2021.chs.srt", "url": ar_base["url"] + "/files/dune.chs.srt"}],
+                }]}}
+            if path == "/files/dune.chs.srt":
+                return 200, {}, make_srt(["沙丘中文字幕"], encoding="gbk")
+            return 404, {}, "not found"
+
+        ar = self.add_server(ar_handler)
+        ar_base["url"] = ar.url
+
+        cfg = self.make_cfg(ASSRT_API_BASE=f"{ar.url}/v1")
+        http = http_client()
+        providers = [
+            XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance),
+            AssrtProvider("tok-test", http, LOG, api_base=ar.url + "/v1", requests_per_minute=0),
+        ]
+        state = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, providers, None, state).run()
+        self.assertEqual(stats.downloaded, 1)
+        self.assertEqual(stats.failed, 0)
+        out = self.media / "movies/Dune (2021)/Dune (2021).zh-CN.srt"
+        self.assertTrue(out.is_file())
+        self.assertIn("沙丘中文字幕", out.read_text(encoding="utf-8"))
+
+        # 迅雷候选下载失败一次，然后回退伪射手
+        self.assertEqual(len(xl.requests_for("/xl/missing.srt")), 1)
+        ar_search = ar.requests_for("/v1/sub/search")
+        self.assertEqual([r["params"]["q"] for r in ar_search], ["Dune 2021", "Dune"])
+        for r in ar_search:
+            self.assertEqual(r["headers"].get("authorization"), "Bearer tok-test")
+            self.assertNotIn("token", r["params"])
+        detail = ar.requests_for("/v1/sub/detail")
+        self.assertEqual(len(detail), 1)
+        self.assertEqual(detail[0]["params"], {"id": "9001"})
+        self.assertEqual(detail[0]["headers"].get("authorization"), "Bearer tok-test")
+        file_req = ar.requests_for("/files/dune.chs.srt")[0]
+        self.assertNotIn("authorization", file_req["headers"])
+        self.assertEqual(ar.requests_for("/arch/dune.zip"), [])
+        row = state._db().execute(
+            "SELECT a.status, a.provider, d.source_id FROM attempts a JOIN downloads d "
+            "ON d.media_path=a.media_path AND d.language=a.language WHERE a.media_path=? AND a.language=?",
+            (str(media_file), "zh-cn"),
+        ).fetchone()
+        self.assertEqual(tuple(row), ("downloaded", "assrt", "9001"))
+        state.close()
+
+    def test_quota_disables_provider_and_defers(self):
+        write_file(self.media / "movies/Q1 (2020)/Q1 (2020).mkv")
+        write_file(self.media / "movies/Q2 (2020)/Q2 (2020).mkv")
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": []}
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        ar = self.add_server(lambda req: (200, {}, {"status": 30900, "errmsg": "you are exceeding request limits"}))
+        cfg = self.make_cfg(ASSRT_API_BASE=f"{ar.url}/v1")
+        http = http_client()
+        providers = [
+            XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance, max_queries=1),
+            AssrtProvider("tok-test", http, LOG, api_base=ar.url + "/v1", requests_per_minute=0),
+        ]
+        state = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, providers, None, state).run()
+        self.assertEqual(stats.deferred, 2)
+        self.assertEqual(stats.no_result, 0)
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(stats.provider_errors, 1)
+        self.assertEqual(stats.downloaded, 0)
+        # 伪射手只被调用一次后即停用；迅雷两次搜索均无结果但不记录失败/无结果
+        self.assertEqual(len(ar.requests_for("/v1/sub/search")), 1)
+        self.assertEqual(len(xl.requests_for("/oracle/subtitle")), 2)
+        self.assertEqual(state.totals()["attempts"], 0)
+        state.close()
+
+    def test_auth_error_disables_provider_and_defers(self):
+        write_file(self.media / "movies/Q1 (2020)/Q1 (2020).mkv")
+        xl = self.add_server(lambda req: (200, {}, {"code": 0, "data": []}))
+        ar = self.add_server(lambda req: (400, {}, {"status": 20001, "errmsg": "invalid token"}))
+        cfg = self.make_cfg(ASSRT_API_BASE=f"{ar.url}/v1")
+        http = http_client()
+        providers = [
+            XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance),
+            AssrtProvider("bad-token", http, LOG, api_base=ar.url + "/v1", requests_per_minute=0),
+        ]
+        state = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, providers, None, state).run()
+        self.assertEqual(stats.deferred, 1)
+        self.assertEqual(stats.no_result, 0)
+        self.assertEqual(stats.provider_errors, 1)
+        self.assertEqual(len(ar.requests_for("/v1/sub/search")), 1)
+        self.assertEqual(state.totals()["attempts"], 0)
+        state.close()
+
+    def test_no_result_retry_window(self):
+        media_file = self.media / "movies/Old Movie (2000)/Old Movie (2000).mkv"
+        write_file(media_file)
+        flag = {"ok": False}
+        xl_base: dict = {}
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                if not flag["ok"]:
+                    return 200, {}, {"code": 0, "data": []}
+                return 200, {}, {"code": 0, "data": [
+                    xunlei_row(name="Old.Movie.chs.srt", simple_name="简体[SRT]老电影(2000)", url=xl_base["url"] + "/xl/old.srt", languages=["简体"], duration=0, cid="O1"),
+                ]}
+            if req["path"] == "/xl/old.srt":
+                return 200, {}, make_srt(["老电影字幕"])
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        xl_base["url"] = xl.url
+        cfg = self.make_cfg(SUBTITLE_PROVIDERS="xunlei", SUBTITLE_LANGS="zh-cn", RETRY_NO_RESULT_HOURS="24")
+        http = http_client()
+        clock = {"t": 1_000_000.0}
+        out = self.media / "movies/Old Movie (2000)/Old Movie (2000).zh-CN.srt"
+
+        def run_once():
+            p = XunleiProvider(
+                http, LOG, api_url=xl.url + "/oracle/subtitle",
+                duration_tolerance=cfg.duration_tolerance, max_queries=1,
+            )
+            st = State(cfg.db_path).init()
+            return self.make_engine(cfg, [p], None, st, now_fn=lambda: clock["t"]).run(), st
+
+        stats1, st1 = run_once()
+        self.assertEqual(stats1.no_result, 1)
+        self.assertEqual(stats1.downloaded, 0)
+        self.assertEqual(len(xl.requests_for("/oracle/subtitle")), 1)
+        self.assertFalse(out.exists())
+        row = st1._db().execute("SELECT status, attempts FROM attempts WHERE media_path=?", (str(media_file),)).fetchone()
+        self.assertEqual(tuple(row), ("no_result", 1))
+        st1.close()
+
+        # 1 小时后仍在重试等待期：不发请求
+        flag["ok"] = True
+        clock["t"] += 3600
+        stats2, st2 = run_once()
+        self.assertEqual(stats2.retry_later, 1)
+        self.assertEqual(stats2.no_result, 0)
+        self.assertEqual(len(xl.requests_for("/oracle/subtitle")), 1)
+        st2.close()
+
+        # 超过 24 小时后重试并成功
+        clock["t"] += 24 * 3600
+        stats3, st3 = run_once()
+        self.assertEqual(stats3.downloaded, 1)
+        self.assertTrue(out.is_file())
+        self.assertEqual(len(xl.requests_for("/oracle/subtitle")), 2)
+        row = st3._db().execute("SELECT status, attempts, provider, subtitle_path FROM attempts WHERE media_path=?", (str(media_file),)).fetchone()
+        self.assertEqual((row[0], row[1], row[2]), ("downloaded", 2, "xunlei"))
+        self.assertTrue(row[3].endswith("Old Movie (2000).zh-CN.srt"))
+        st3.close()
+
+    def test_unlabeled_sidecar_behaviour(self):
+        write_file(self.media / "movies/Movie (2020)/Movie (2020).mkv")
+        write_file(self.media / "movies/Movie (2020)/Movie (2020).srt", b"unlabeled")
+        xl_base: dict = {}
+
+        def handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": [
+                    xunlei_row(name="Movie.chs.srt", simple_name="简体[SRT]电影(2020)", url=xl_base["url"] + "/xl/movie.srt", languages=["简体"], duration=0, cid="MV1"),
+                ]}
+            if req["path"] == "/xl/movie.srt":
+                return 200, {}, make_srt(["电影字幕"])
+            return 404, {}, "not found"
+
+        xl = self.add_server(handler)
+        xl_base["url"] = xl.url
+        http = http_client()
+
+        # 默认：无语言标记的字幕也算已有字幕
+        cfg = self.make_cfg(SUBTITLE_PROVIDERS="xunlei")
+        p = XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)
+        st = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, [p], None, st).run()
+        self.assertEqual(stats.skipped_existing, 1)
+        self.assertEqual(stats.missing_items, 0)
+        self.assertEqual(xl.requests, [])
+        st.close()
+
+        # IGNORE_UNLABELED_SUBTITLES=true：忽略无标记字幕，补下载中文
+        cfg2 = self.make_cfg(SUBTITLE_PROVIDERS="xunlei", IGNORE_UNLABELED_SUBTITLES="true")
+        p2 = XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg2.duration_tolerance)
+        st2 = State(cfg2.db_path).init()
+        stats2 = self.make_engine(cfg2, [p2], None, st2).run()
+        self.assertEqual(stats2.downloaded, 1)
+        out = self.media / "movies/Movie (2020)/Movie (2020).zh-CN.srt"
+        self.assertTrue(out.is_file())
+        self.assertEqual((self.media / "movies/Movie (2020)/Movie (2020).srt").read_bytes(), b"unlabeled")
+        st2.close()
+
+    def test_emby_only_mode_and_missing_local_file(self):
+        write_file(self.media / "movies/Exists (2020)/Exists (2020).mkv")
+        emby_state: dict = {}
+        movies = [
+            movie_raw("m1", "Exists", "/emby-media/movies/Exists (2020)/Exists (2020).mkv", 2020, 6000),
+            movie_raw("m2", "Ghost", "/emby-media/movies/Ghost (2021)/Ghost (2021).mkv", 2021, 6000),
+        ]
+        emby_srv = self.add_server(make_emby_server(emby_state, movies, [], []))
+        xl_base: dict = {}
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                name = req["params"].get("name", "").lower()
+                if "exists" in name:
+                    return 200, {}, {"code": 0, "data": [
+                        xunlei_row(name="Exists.chs.srt", simple_name="简体[SRT]存在(2020)", url=xl_base["url"] + "/xl/exists.srt", languages=["简体"], duration=6000000, cid="EX1"),
+                    ]}
+                return 200, {}, {"code": 0, "data": []}
+            if req["path"] == "/xl/exists.srt":
+                return 200, {}, make_srt(["存在字幕"])
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        xl_base["url"] = xl.url
+        cfg = self.make_cfg(
+            MEDIA_PATHS="",
+            SUBTITLE_PROVIDERS="xunlei",
+            EMBY_URL=emby_srv.url, EMBY_API_KEY="EMBYKEY",
+            EMBY_PATH_MAPPING=f"/emby-media={self.media}",
+        )
+        cfg.validate()
+        http = http_client()
+        providers = [XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)]
+        st = State(cfg.db_path).init()
+        emby = EmbyClient(cfg.emby_url, cfg.emby_api_key, http, LOG)
+        stats = self.make_engine(cfg, providers, emby, st).run()
+        self.assertEqual(stats.emby_items, 2)
+        self.assertEqual(stats.scanned_items, 1)
+        self.assertEqual(stats.skipped_missing_file, 1)
+        self.assertEqual(stats.downloaded, 1)
+        self.assertTrue((self.media / "movies/Exists (2020)/Exists (2020).zh-CN.srt").is_file())
+        self.assertEqual(emby_state["refresh"], 1)
+        self.assertEqual([r["params"]["name"] for r in xl.requests_for("/oracle/subtitle")], ["Exists (2020).mkv"])
+        st.close()
+
+    def test_max_subs_per_item(self):
+        for max_subs, expect_tw in ((1, False), (2, True)):
+            with self.subTest(max_subs=max_subs):
+                root = self.tmp / f"case{max_subs}"
+                write_file(root / "media/movies/Both (2020)/Both (2020).mkv")
+                xl_base: dict = {}
+
+                def xl_handler(req):
+                    if req["path"] == "/oracle/subtitle":
+                        return 200, {}, {"code": 0, "data": [
+                            xunlei_row(name="both.chs.srt", simple_name="简体[SRT]两者(2020)", url=xl_base["url"] + "/xl/both-chs.srt", languages=["简体"], duration=0, cid="X1"),
+                            xunlei_row(name="both.cht.srt", simple_name="繁体[SRT]两者(2020)", url=xl_base["url"] + "/xl/both-cht.srt", languages=["繁体"], duration=0, cid="X2"),
+                        ]}
+                    if req["path"] == "/xl/both-chs.srt":
+                        return 200, {}, make_srt(["简体字幕"])
+                    if req["path"] == "/xl/both-cht.srt":
+                        return 200, {}, make_srt(["繁體字幕"])
+                    return 404, {}, "not found"
+
+                xl = self.add_server(xl_handler)
+                xl_base["url"] = xl.url
+                env = {
+                    "MEDIA_PATHS": str(root / "media"),
+                    "SUBTITLE_LANGS": "zh-cn,zh-tw",
+                    "MAX_SUBS_PER_ITEM": str(max_subs),
+                    "SUBTITLE_PROVIDERS": "xunlei",
+                    "DB_PATH": str(root / "state.db"),
+                }
+                cfg = Config.from_env(env)
+                http = http_client()
+                p = XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)
+                st = State(cfg.db_path).init()
+                stats = self.make_engine(cfg, [p], None, st).run()
+                self.assertEqual(stats.downloaded, max_subs)
+                zh_file = root / "media/movies/Both (2020)/Both (2020).zh-CN.srt"
+                tw_file = root / "media/movies/Both (2020)/Both (2020).zh-TW.srt"
+                self.assertTrue(zh_file.is_file())
+                self.assertEqual(tw_file.exists(), expect_tw)
+                # 同一轮内第二次搜索命中迅雷缓存，只发一次 HTTP 查询
+                self.assertEqual(len(xl.requests_for("/oracle/subtitle")), 1)
+                st.close()
+
+
+class TestEmbyClient(EngineCase):
+    def test_auth_error_and_library_filter(self):
+        emby_state = {"token": "GOODKEY"}
+        movies = [movie_raw("m1", "Inception", "/emby-media/movies/Inception (2010)/Inception (2010).mkv", 2010, 8462)]
+        episodes = [episode_raw("e1", "Breaking Bad", "s1", "/emby-media/tv/Breaking Bad/Season 1/E01.mkv", 1, 1, 2800)]
+        emby_srv = self.add_server(make_emby_server(emby_state, movies, episodes, [{"Id": "s1", "Name": "Breaking Bad", "OriginalTitle": "Breaking Bad", "ProviderIds": {}}]))
+
+        http = http_client()
+        # 错误 Key -> 401 -> EmbyError
+        bad = EmbyClient(emby_srv.url, "BADKEY", http, LOG)
+        with self.assertRaises(EmbyError) as ctx:
+            bad.get_media_items()
+        self.assertIn("401", str(ctx.exception))
+
+        good = EmbyClient(emby_srv.url, "GOODKEY", http, LOG)
+        # 自动补 /emby 前缀
+        self.assertEqual(good.base_url, emby_srv.url + "/emby")
+        # 只选电影库：不应查询剧集/音乐库，也不应请求 Series
+        before = len(emby_srv.requests)
+        items = good.get_media_items(["电影"])
+        self.assertEqual([(it.kind, it.title) for it in items], [("movie", "Inception")])
+        new_reqs = emby_srv.requests[before:]
+        self.assertTrue(all(r["params"].get("ParentId") == "lib-movies" for r in new_reqs if r["path"] == "/emby/Items"))
+        self.assertFalse(any(r["params"].get("IncludeItemTypes") == "Series" for r in new_reqs if r["path"] == "/emby/Items"))
+
+        # 按 ID 选库
+        items_all = good.get_media_items(["lib-tv"])
+        self.assertEqual([it.kind for it in items_all], ["episode"])
+        ep = items_all[0]
+        self.assertEqual((ep.title, ep.season, ep.episode, ep.duration_ms), ("Breaking Bad", 1, 1, 2800_000))
+        # 不存在的库
+        with self.assertRaises(EmbyError) as ctx2:
+            good.get_media_items(["不存在"])
+        self.assertIn("不存在", str(ctx2.exception))
+        self.assertIn("电影", str(ctx2.exception))
+
+    def test_media_stream_parsing(self):
+        emby_state = {"token": "GOODKEY"}
+        movies = [movie_raw("m1", "M", "/emby-media/movies/M/M.mkv", 2020, 6000, streams=[
+            {"Type": "Video", "Language": "eng"},
+            {"Type": "Subtitle", "Language": "eng", "IsExternal": False},
+            {"Type": "Subtitle", "Language": "zh", "DisplayLanguage": "Chinese (Traditional)", "IsExternal": False},
+            {"Type": "Subtitle", "Language": "", "IsExternal": True, "Path": "/x/M.foo.srt"},
+            {"Type": "Subtitle", "Language": "", "IsExternal": True, "Path": "/x/M.srt"},
+        ])]
+        emby_srv = self.add_server(make_emby_server(emby_state, movies, [], []))
+        client = EmbyClient(emby_srv.url, "GOODKEY", http_client(), LOG)
+        items = client.get_media_items()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].emby_existing, {"en", "zh-tw"})
+        self.assertTrue(items[0].emby_unlabeled)
+        self.assertEqual(items[0].duration_ms, 6000_000)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,31 @@
+services:
+  emby-subtitle:
+    build: .
+    image: emby-subtitle:latest
+    container_name: emby-subtitle
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      DB_PATH: /data/state.db
+    volumes:
+      # SQLite 状态/历史数据库（命名卷，自动使用镜像内 app 用户权限）
+      - emby-subtitle-data:/data
+      # 媒体目录（需可读写：程序会在视频/.strm 同目录写入字幕文件）
+      # 容器内路径为 /mnt/media；如果 Emby 里看到的路径不是 /mnt/media，
+      # 请在 .env 中配置 EMBY_PATH_MAPPING（例如 EMBY_PATH_MAPPING=/volume1/media=/mnt/media）。
+      - ${MEDIA_ROOT:-/mnt/media}:/mnt/media
+      # 如需映射到其他容器内路径，可按需追加挂载，例如：
+      # - /volume1/media:/media
+    # Linux 下通过 host.docker.internal 访问宿主机上的 Emby 时取消注释：
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  emby-subtitle-data:

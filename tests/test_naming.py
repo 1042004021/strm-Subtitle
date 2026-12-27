@@ -1,0 +1,253 @@
+"""文件名解析 / 语言 / 字幕命名测试。"""
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+from app.naming import (
+    detect_sidecar_subtitles,
+    existing_tokens_satisfy,
+    extract_season_episode,
+    is_meaningful_name,
+    normalize_emby_stream_language,
+    normalize_existing_language,
+    normalize_target_language,
+    output_language_tag,
+    parse_media_filename,
+    parse_target_languages,
+    subtitle_output_path,
+    title_similarity,
+)
+
+
+class TestLanguage(unittest.TestCase):
+    def test_target_normalization(self):
+        cases = {
+            "zh": "zh-cn", "ZH": "zh-cn", "zh-Hans": "zh-cn", "chs": "zh-cn", "zh_CN": "zh-cn",
+            "zh-Hant": "zh-tw", "cht": "zh-tw", "zh-HK": "zh-tw", "zh-TW": "zh-tw",
+            "zh-ca": "zh-ca", "ze": "ze",
+            "eng": "en", "English": "en", "jpn": "ja", "kor": "ko",
+            "pt-BR": "pt-br", "en-US": "en-us",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_target_language(raw), expected)
+
+    def test_target_normalization_invalid(self):
+        for bad in ("", "  ", "??", "中文语言", "z"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    normalize_target_language(bad)
+
+    def test_parse_target_languages(self):
+        self.assertEqual(parse_target_languages("zh-cn, zh-tw, en, CHS"), ["zh-cn", "zh-tw", "en"])
+        self.assertEqual(parse_target_languages(""), [])
+
+    def test_output_tags_and_paths(self):
+        self.assertEqual(output_language_tag("zh-cn"), "zh-CN")
+        self.assertEqual(output_language_tag("zh-tw"), "zh-TW")
+        self.assertEqual(output_language_tag("en"), "en")
+        self.assertEqual(output_language_tag("pt-br"), "pt-BR")
+        self.assertEqual(output_language_tag("zh-ca"), "zh-HK")
+        self.assertEqual(subtitle_output_path("/media/Inception (2010)/Inception (2010).mkv", "zh-cn"), "/media/Inception (2010)/Inception (2010).zh-CN.srt")
+        self.assertEqual(subtitle_output_path("/media/Show/Show.S01E01.strm", "zh-tw", "ass"), "/media/Show/Show.S01E01.zh-TW.ass")
+        self.assertEqual(subtitle_output_path("/media/Movie.2020.strm", "pt-br"), "/media/Movie.2020.pt-BR.srt")
+
+    def test_existing_language_normalization(self):
+        cases = {
+            "zh": "zh", "zho": "zh", "chi": "zh", "Chinese": "zh", "中文": "zh", "双语": "zh",
+            "zh-CN": "zh-cn", "zh-Hans": "zh-cn", "zh-Hans-CN": "zh-cn", "chs": "zh-cn",
+            "Chinese (Simplified)": "zh-cn", "Chinese Simplified": "zh-cn",
+            "zh-TW": "zh-tw", "zh-HK": "zh-tw", "zh-Hant": "zh-tw", "cht": "zh-tw",
+            "Chinese (Traditional)": "zh-tw", "Cantonese": "zh-ca", "zh-yue": "zh-ca",
+            "eng": "en", "English (US)": "en", "en-US": "en", "jpn": "ja", "Japanese": "ja",
+            "kor": "ko", "pt-BR": "pt", "greek": "el", "zh_cn": "zh-cn",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_existing_language(raw), expected)
+        for bad in ("", None, "unknown", "sdh", "default"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(normalize_existing_language(bad))
+
+    def test_existing_tokens_satisfy(self):
+        self.assertTrue(existing_tokens_satisfy("zh-cn", {"zh-cn"}))
+        self.assertTrue(existing_tokens_satisfy("zh-cn", {"zh"}))  # 语言未知的中文算满足
+        self.assertFalse(existing_tokens_satisfy("zh-cn", {"zh-tw"}))
+        self.assertTrue(existing_tokens_satisfy("zh-tw", {"zh-tw"}))
+        self.assertTrue(existing_tokens_satisfy("zh-tw", {"zh-ca"}))
+        self.assertTrue(existing_tokens_satisfy("zh-tw", {"zh"}))
+        self.assertFalse(existing_tokens_satisfy("zh-tw", {"zh-cn"}))
+        self.assertTrue(existing_tokens_satisfy("zh-ca", {"zh-tw"}))
+        self.assertTrue(existing_tokens_satisfy("ze", {"zh-cn"}))
+        self.assertTrue(existing_tokens_satisfy("en", {"en"}))
+        self.assertFalse(existing_tokens_satisfy("en", {"fr"}))
+        self.assertTrue(existing_tokens_satisfy("pt-br", {"pt"}))
+        self.assertFalse(existing_tokens_satisfy("zh-cn", set()))
+
+    def test_emby_stream_language(self):
+        cases = [
+            ({"Language": "eng"}, "en"),
+            ({"Language": "zho"}, "zh"),
+            ({"Language": "zh", "DisplayLanguage": "Chinese (Simplified)"}, "zh-cn"),
+            ({"Language": "chi", "DisplayLanguage": "Chinese (Traditional)"}, "zh-tw"),
+            ({"Language": "zh", "Title": "简体中文"}, "zh-cn"),
+            ({"Language": "zh", "Title": "繁体中文"}, "zh-tw"),
+            ({"Language": "zh-Hans"}, "zh-cn"),
+            ({"Language": "", "Title": "Chinese"}, "zh"),
+            ({"Language": "", "IsExternal": True, "Path": "/media/Movie.zh-CN.srt"}, "zh-cn"),
+            ({"Language": "", "IsExternal": True, "Path": "/media/Movie.chs.forced.srt"}, "zh-cn"),
+            ({"Language": "", "IsExternal": True, "Path": "/media/Movie.srt"}, None),
+            ({"Language": "fra"}, "fr"),
+        ]
+        for stream, expected in cases:
+            with self.subTest(stream=stream):
+                self.assertEqual(normalize_emby_stream_language(stream), expected)
+
+
+class TestFilenameParsing(unittest.TestCase):
+    def test_movies(self):
+        cases = [
+            ("/media/movies/Inception (2010)/Inception (2010).mkv", ("Inception", 2010)),
+            ("/media/movies/Inception (2010)/Inception (2010).strm", ("Inception", 2010)),
+            ("/media/movies/流浪地球.2019.1080p.BluRay.x264.mkv", ("流浪地球", 2019)),
+            ("/media/movies/Inception.2010.1080p.BluRay.x264-GROUP.mkv", ("Inception", 2010)),
+            ("/media/movies/Blade.Runner.2049.2017.1080p.BluRay.mkv", ("Blade Runner 2049", 2017)),
+            ("/media/movies/Blade Runner 2049/Blade Runner 2049.mkv", ("Blade Runner 2049", None)),
+            ("/media/movies/1917.2019.1080p.mkv", ("1917", 2019)),
+            ("/media/movies/1917 (2019)/1917 (2019).mkv", ("1917", 2019)),
+            ("/media/movies/2012.mkv", ("2012", None)),
+            ("/media/movies/Charlotte's Web (2006)/Charlotte's Web (2006).mkv", ("Charlotte's Web", 2006)),
+            ("/media/movies/Charlotte's.Web.mkv", ("Charlotte's Web", None)),
+            ("/media/movies/Se7en.mkv", ("Se7en", None)),
+            ("/media/movies/Dune.Part.Two.2024.2160p.WEB-DL.mkv", ("Dune Part Two", 2024)),
+            ("/media/movies/电影/盗梦空间 (2010)/盗梦空间.mkv", ("盗梦空间", 2010)),
+            ("/media/movies/电影/盗梦空间 (2010)/movie.mkv", ("盗梦空间", 2010)),
+            ("/media/movies/电影/流浪地球.mkv", ("流浪地球", None)),
+            ("/media/movies/Ocean's Eleven (2001)/Ocean's Eleven.mkv", ("Ocean's Eleven", 2001)),
+        ]
+        for path, (title, year) in cases:
+            with self.subTest(path=path):
+                parsed = parse_media_filename(path)
+                self.assertEqual(parsed.kind, "movie")
+                self.assertEqual(parsed.title, title)
+                self.assertEqual(parsed.year, year)
+
+    def test_episodes(self):
+        cases = [
+            ("/media/tv/Breaking.Bad.S01E02.720p.mkv", ("Breaking Bad", 1, 2)),
+            ("/media/tv/Breaking.Bad/Season 1/Breaking.Bad.S01E02.1080p.mkv", ("Breaking Bad", 1, 2)),
+            ("/media/tv/Breaking.Bad/Season 1/S01E02.mkv", ("Breaking Bad", 1, 2)),
+            ("/media/tv/Breaking.Bad/Season 1/02.mkv", ("Breaking Bad", 1, 2)),
+            ("/media/tv/Breaking.Bad/S02E03.mkv", ("Breaking Bad", 2, 3)),
+            ("/media/tv/Breaking.Bad/Season 1/Breaking.Bad.S01.EP02.mkv", ("Breaking Bad", 1, 2)),
+            ("/media/tv/庆余年/第二季/第05集.mkv", ("庆余年", 2, 5)),
+            ("/media/tv/庆余年/第2季/庆余年.第05集.mkv", ("庆余年", 2, 5)),
+            ("/media/tv/庆余年/庆余年.S01E01.2160p.mkv", ("庆余年", 1, 1)),
+            ("/media/tv/庆余年/第二季/庆余年.第05集.strm", ("庆余年", 2, 5)),
+            ("/media/tv/Show/Season 1/Show - E03.mkv", ("Show", 1, 3)),
+            ("/media/tv/Show/Season 2/Show.E04.mkv", ("Show", 2, 4)),
+            ("/media/tv/Show (2020) - S01E01.strm", ("Show", 1, 1)),
+            ("/media/tv/The.Office.US.S02E01.mkv", ("The Office US", 2, 1)),
+            ("/media/tv/Some.Show/Season 1/Some.Show.1x02.mkv", ("Some Show", 1, 2)),
+        ]
+        for path, (title, season, ep) in cases:
+            with self.subTest(path=path):
+                parsed = parse_media_filename(path)
+                self.assertEqual(parsed.kind, "episode")
+                self.assertEqual(parsed.title, title)
+                self.assertEqual((parsed.season, parsed.episode), (season, ep))
+
+    def test_extract_season_episode_candidates(self):
+        cases = {
+            "简体[SRT]绝命毒师S01E02": (1, 2),
+            "庆余年(2019)S01E01": (1, 1),
+            "Show.S01.EP02.mkv": (1, 2),
+            "Show.1x02.mkv": (1, 2),
+            "Show S01E02 720p": (1, 2),
+            "庆余年第一季_4K_EP01": (None, 1),
+            "庆余年 第2季 第05集": (2, 5),
+            "Se7en": (None, None),
+            "Movie.2013.1080p": (None, None),
+            "绝命毒师 第一季 全13集": (None, None),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(extract_season_episode(text), expected)
+
+    def test_meaningful_name(self):
+        self.assertTrue(is_meaningful_name("Inception (2010)"))
+        self.assertTrue(is_meaningful_name("Severance.S01E02.1080p.WEB-DL"))
+        self.assertTrue(is_meaningful_name("流浪地球.2019.2160p"))
+        self.assertTrue(is_meaningful_name("Arrival.2016"))
+        self.assertFalse(is_meaningful_name("S01E01"))
+        self.assertFalse(is_meaningful_name("01"))
+        self.assertFalse(is_meaningful_name("E02.1080p"))
+        self.assertFalse(is_meaningful_name("movie"))
+        self.assertFalse(is_meaningful_name("Show.S01E02.1080p"[:0]))
+
+    def test_title_similarity(self):
+        self.assertEqual(title_similarity("Breaking Bad", "Breaking.Bad"), 1.0)
+        self.assertEqual(title_similarity("盗梦空间", "盗梦空间"), 1.0)
+        self.assertGreater(title_similarity("The Wandering Earth", "Wandering Earth 2019"), 0.7)
+        self.assertLess(title_similarity("Inception", "Interstellar"), 0.5)
+        self.assertEqual(title_similarity("", "x"), 0.0)
+
+
+class TestSidecarDetection(unittest.TestCase):
+    def _make(self, files):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for f in files:
+            with open(os.path.join(self.tmp.name, f), "wb") as fp:
+                fp.write(b"x")
+        return self.tmp.name
+
+    def test_language_tagged_sidecars(self):
+        d = self._make([
+            "Movie.mkv", "Movie.zh-CN.srt", "Movie.en.forced.srt", "Movie.zh-Hans.sdh.ass",
+            "Movie.cht.vtt", "Other.zh.srt",
+        ])
+        langs, unlabeled = detect_sidecar_subtitles(os.path.join(d, "Movie.mkv"), os.listdir(d))
+        self.assertEqual(langs, {"zh-cn", "en", "zh-tw"})
+        self.assertFalse(unlabeled)
+
+    def test_unrecognized_token_counts_as_unlabeled(self):
+        d = self._make(["Movie.mkv", "Movie.zh-CN.srt", "Movie.thirdlang.srt"])
+        langs, unlabeled = detect_sidecar_subtitles(os.path.join(d, "Movie.mkv"), os.listdir(d))
+        self.assertEqual(langs, {"zh-cn"})
+        self.assertTrue(unlabeled)
+
+        d2 = self._make(["Movie.mkv", "Movie.zh-CN&en.srt"])
+        langs2, unlabeled2 = detect_sidecar_subtitles(os.path.join(d2, "Movie.mkv"), os.listdir(d2))
+        self.assertEqual(langs2, {"zh"})  # 带中文的复合标记视为通用中文
+        self.assertFalse(unlabeled2)
+        self.assertNotIn("zh", langs)
+
+    def test_unlabeled(self):
+        d = self._make(["Movie.mkv", "Movie.srt"])
+        langs, unlabeled = detect_sidecar_subtitles(os.path.join(d, "Movie.mkv"), os.listdir(d))
+        self.assertEqual(langs, set())
+        self.assertTrue(unlabeled)
+
+        d2 = self._make(["Movie.mkv", "Movie.zh-CN.2.srt"])
+        langs2, unlabeled2 = detect_sidecar_subtitles(os.path.join(d2, "Movie.mkv"), os.listdir(d2))
+        self.assertEqual(langs2, {"zh-cn"})
+        self.assertFalse(unlabeled2)
+
+    def test_no_sidecar(self):
+        d = self._make(["Movie.mkv", "Movie.zh-CN.srt.bak", "Movie.SRT"])
+        langs, unlabeled = detect_sidecar_subtitles(os.path.join(d, "Movie.mkv"), os.listdir(d))
+        self.assertEqual(langs, set())
+        self.assertTrue(unlabeled)  # Movie.SRT 无语言标记
+
+    def test_strm_sidecar(self):
+        d = self._make(["Movie (2010).strm", "Movie (2010).zh-CN.srt"])
+        langs, unlabeled = detect_sidecar_subtitles(os.path.join(d, "Movie (2010).strm"), os.listdir(d))
+        self.assertEqual(langs, {"zh-cn"})
+        self.assertFalse(unlabeled)
+
+
+if __name__ == "__main__":
+    unittest.main()
