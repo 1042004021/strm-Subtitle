@@ -33,6 +33,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.scan_interval_minutes, 720)
         self.assertEqual(cfg.log_level, "INFO")
         self.assertTrue(cfg.emby_refresh)
+        self.assertEqual(cfg.emby_refresh_batch, 100)
         self.assertTrue(cfg.skip_sample_files)
         self.assertFalse(cfg.dry_run)
         self.assertFalse(cfg.ignore_unlabeled_subtitles)
@@ -111,6 +112,7 @@ class TestConfig(unittest.TestCase):
             Config.from_env(base_env(MAX_SUBS_PER_ITEM="abc"))
         for key, val in (
             ("MAX_SUBS_PER_ITEM", "0"), ("MAX_SUBS_PER_ITEM", "11"),
+            ("EMBY_REFRESH_BATCH", "-1"), ("EMBY_REFRESH_BATCH", "10001"),
             ("RETRY_NO_RESULT_HOURS", "-1"), ("RETRY_FAILED_MINUTES", "-1"),
             ("SUBTITLE_DURATION_TOLERANCE", "0.9"), ("SUBTITLE_DURATION_TOLERANCE", "-0.1"),
             ("ASSRT_REQUESTS_PER_MINUTE", "0"), ("ASSRT_REQUESTS_PER_MINUTE", "61"),

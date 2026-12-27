@@ -49,6 +49,7 @@ class SyncEngine:
         self._now = now_fn
         self._disabled: set[str] = set()
         self._dir_cache: dict[str, list[str]] = {}
+        self._pending_refresh = 0  # 上次刷新 Emby 之后新增的字幕数
 
     # ------------------------------------------------------------------
     def run(self) -> RunStats:
@@ -56,6 +57,7 @@ class SyncEngine:
         stats = RunStats()
         self._disabled.clear()
         self._dir_cache.clear()
+        self._pending_refresh = 0
         cfg = self.config
         self.logger.info(
             "开始同步%s: 字幕源=%s，目标语言=%s，媒体目录=%s，Emby=%s",
@@ -398,6 +400,8 @@ class SyncEngine:
                     lang, item.label, provider.name, (cand.title or cand.release or cand.candidate_id)[:80],
                     size / 1024.0, out_path,
                 )
+                self._pending_refresh += 1
+                self._refresh_emby_batch()
                 return "downloaded"
             # 该字幕源未成功：若因配额/认证被停用则尝试下一个字幕源；否则也继续尝试下一个字幕源
 
@@ -448,12 +452,30 @@ class SyncEngine:
                 pass
             raise
 
+    def _refresh_emby_batch(self) -> None:
+        """大库首次补字幕时，每新增 EMBY_REFRESH_BATCH 条字幕就刷新一次，避免长轮次期间媒体库一直看不到新字幕。"""
+        cfg = self.config
+        batch = cfg.emby_refresh_batch
+        if batch <= 0 or self._pending_refresh < batch:
+            return
+        if self.emby is None or not cfg.emby_refresh or cfg.dry_run:
+            return
+        try:
+            self.emby.refresh_library()
+            self._pending_refresh = 0
+            self.logger.info("本轮已累计新增 %d 条字幕，已通知 Emby 刷新媒体库", batch)
+        except EmbyError as e:
+            self.logger.warning("通知 Emby 刷新媒体库失败: %s", e)
+
     def _refresh_emby(self, stats: RunStats) -> None:
         cfg = self.config
         if stats.downloaded <= 0 or self.emby is None or not cfg.emby_refresh or cfg.dry_run:
             return
+        if self._pending_refresh <= 0:
+            return
         try:
             self.emby.refresh_library()
+            self._pending_refresh = 0
             self.logger.info("已通知 Emby 刷新媒体库")
         except EmbyError as e:
             self.logger.warning("通知 Emby 刷新媒体库失败: %s", e)

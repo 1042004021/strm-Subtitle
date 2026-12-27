@@ -81,13 +81,14 @@ class Config:
     emby_path_mapping: list[tuple[str, str]] = field(default_factory=list)
     emby_libraries: list[str] = field(default_factory=list)
     emby_refresh: bool = True
+    emby_refresh_batch: int = 100
     # ---- 媒体扫描 ----
     media_paths: list[str] = field(default_factory=list)
     skip_sample_files: bool = True
     # ---- 字幕规则 ----
     subtitle_langs: list[str] = field(default_factory=lambda: ["zh-cn", "zh-tw"])
     subtitle_providers: list[str] = field(default_factory=lambda: ["xunlei", "assrt"])
-    xunlei_api_url: str = "https://api.shoulei-ssl.xunlei.com/oracle/subtitle"
+    xunlei_api_url: str = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle"
     max_subs_per_item: int = 1
     ignore_unlabeled_subtitles: bool = False
     retry_no_result_hours: float = 24.0
@@ -115,6 +116,7 @@ class Config:
         cfg.emby_path_mapping = parse_path_mapping(_env_str(env, "EMBY_PATH_MAPPING"))
         cfg.emby_libraries = _split_multi(_env_str(env, "EMBY_LIBRARIES"))
         cfg.emby_refresh = _env_bool(env, "EMBY_REFRESH", True)
+        cfg.emby_refresh_batch = _env_int(env, "EMBY_REFRESH_BATCH", 100)
 
         cfg.media_paths = _split_multi(_env_str(env, "MEDIA_PATHS"))
         cfg.skip_sample_files = _env_bool(env, "SKIP_SAMPLE_FILES", True)
@@ -133,7 +135,7 @@ class Config:
             if name not in providers:
                 providers.append(name)
         cfg.subtitle_providers = providers
-        cfg.xunlei_api_url = _env_str(env, "XUNLEI_API_URL", "https://api.shoulei-ssl.xunlei.com/oracle/subtitle")
+        cfg.xunlei_api_url = _env_str(env, "XUNLEI_API_URL", "https://api-shoulei-ssl.xunlei.com/oracle/subtitle")
 
         cfg.max_subs_per_item = _env_int(env, "MAX_SUBS_PER_ITEM", 1)
         cfg.ignore_unlabeled_subtitles = _env_bool(env, "IGNORE_UNLABELED_SUBTITLES", False)
@@ -194,6 +196,8 @@ class Config:
                 "且未启用 xunlei 字幕源"
             )
 
+        if not (0 <= self.emby_refresh_batch <= 10000):
+            raise ConfigError("EMBY_REFRESH_BATCH 取值范围为 0~10000（0 表示仅在每轮结束后刷新一次）")
         if not (1 <= self.max_subs_per_item <= 10):
             raise ConfigError("MAX_SUBS_PER_ITEM 取值范围为 1~10")
         if self.retry_no_result_hours < 0 or self.retry_failed_minutes < 0:

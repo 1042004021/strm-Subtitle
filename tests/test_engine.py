@@ -280,12 +280,15 @@ class TestFullSync(EngineCase):
         self.assertTrue(all(r["headers"].get("x-emby-token") == "EMBYKEY" for r in item_reqs))
         self.assertEqual([r for r in item_reqs if r["params"].get("ParentId") == "lib-music"], [])
         movie_reqs = [r for r in item_reqs if r["params"].get("ParentId") == "lib-movies" and r["params"].get("IncludeItemTypes") == "Movie,Episode"]
-        self.assertEqual(sorted(int(r["params"]["StartIndex"]) for r in movie_reqs), [0, 1, 2])
+        paged_movie_reqs = [r for r in movie_reqs if r["params"].get("Limit") == "200"]
+        self.assertEqual(sorted(int(r["params"]["StartIndex"]) for r in paged_movie_reqs), [0, 1, 2])
+        # 每个媒体库列表请求前会先用 Limit=20 探测第一页是否返回本地路径
+        self.assertEqual(len([r for r in movie_reqs if r["params"].get("Limit") == "20"]), 1)
         ep_reqs = [r for r in item_reqs if r["params"].get("ParentId") == "lib-tv" and r["params"].get("IncludeItemTypes") == "Movie,Episode"]
         self.assertEqual(sorted(int(r["params"]["StartIndex"]) for r in ep_reqs), [0, 1])
         series_reqs = [r for r in item_reqs if r["params"].get("IncludeItemTypes") == "Series"]
         self.assertEqual(len(series_reqs), 1)
-        movies_req_fields = movie_reqs[0]["params"].get("Fields", "")
+        movies_req_fields = paged_movie_reqs[0]["params"].get("Fields", "")
         self.assertIn("MediaStreams", movies_req_fields)
         self.assertIn("RunTimeTicks", movies_req_fields)
 
@@ -637,6 +640,45 @@ class TestEngineModes(EngineCase):
         self.assertEqual([r["params"]["name"] for r in xl.requests_for("/oracle/subtitle")], ["Exists (2020).mkv"])
         st.close()
 
+    def test_refresh_batch(self):
+        movies = []
+        for i in range(1, 4):
+            rel = f"movies/M{i} (200{i})/M{i} (200{i}).mkv"
+            write_file(self.media / rel)
+            movies.append(movie_raw(f"m{i}", f"M{i}", "/emby-media/" + rel, 2000 + i, 3600))
+        emby_state: dict = {}
+        emby_srv = self.add_server(make_emby_server(emby_state, movies, [], []))
+        base: dict = {}
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": [
+                    xunlei_row(name="m.chs.srt", simple_name="简体[SRT]测试", url=base["url"] + "/xl/m.srt", languages=["简体"], duration=3600000, cid="BATCH"),
+                ]}
+            if req["path"] == "/xl/m.srt":
+                return 200, {}, make_srt(["批量刷新"])
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        base["url"] = xl.url
+        cfg = self.make_cfg(
+            SUBTITLE_PROVIDERS="xunlei",
+            EMBY_URL=emby_srv.url, EMBY_API_KEY="EMBYKEY",
+            EMBY_PATH_MAPPING=f"/emby-media={self.media}",
+            EMBY_REFRESH="true", EMBY_REFRESH_BATCH="2",
+        )
+        cfg.validate()
+        http = http_client()
+        providers = [XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)]
+        emby = EmbyClient(cfg.emby_url, cfg.emby_api_key, http, LOG)
+        st = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, providers, emby, st).run()
+        self.assertEqual(stats.downloaded, 3)
+        self.assertEqual(emby_state["refresh"], 2)  # 第 2 条后刷新一次 + 本轮结束再刷新一次
+        for i in range(1, 4):
+            self.assertTrue((self.media / f"movies/M{i} (200{i})/M{i} (200{i}).zh-CN.srt").is_file())
+        st.close()
+
     def test_max_subs_per_item(self):
         for max_subs, expect_tw in ((1, False), (2, True)):
             with self.subTest(max_subs=max_subs):
@@ -732,6 +774,68 @@ class TestEmbyClient(EngineCase):
         self.assertEqual(items[0].emby_existing, {"en", "zh-tw"})
         self.assertTrue(items[0].emby_unlabeled)
         self.assertEqual(items[0].duration_ms, 6000_000)
+
+
+class TestLimeCompat(EngineCase):
+    """LiMe 等兼容服务器：Emby API 不返回本地 Path（MediaSources 只有 http 流地址）。"""
+
+    def test_pathless_emby_falls_back_to_local_scan_and_refresh(self):
+        media_file = self.media / "movies/测试电影 (2020)/测试电影 (2020).strm"
+        write_file(media_file, "http://example.invalid/x.mkv")
+        state = {"refresh": 0, "items_calls": 0, "refresh_calls": 0}
+
+        def lime_handler(req):
+            if req["path"] == "/emby/Library/VirtualFolders":
+                return 200, {}, [{"Name": "Movies", "ItemId": "lib-movies", "CollectionType": "movies", "Locations": ["/strm/Movies"]}]
+            if req["path"] == "/emby/Items":
+                state["items_calls"] += 1
+                return 200, {}, {"Items": [{
+                    "Id": "abc", "Type": "Movie", "Name": "测试电影", "ProductionYear": 2020,
+                    "Path": None,
+                    "MediaSources": [{"Path": "http://127.0.0.1:8096/Videos/abc/stream?static=true", "MediaStreams": []}],
+                }], "TotalRecordCount": 1}
+            if req["path"] == "/emby/Library/Refresh" and req["method"] == "POST":
+                state["refresh_calls"] += 1
+                return 204, {}, b""
+            return 404, {}, "not found"
+
+        lime = self.add_server(lime_handler)
+        xl_base: dict = {}
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": [
+                    xunlei_row(name="movie.chs.srt", simple_name="简体[SRT]测试电影(2020)", url=xl_base["url"] + "/xl/movie.srt", languages=["简体"], duration=0, cid="L1"),
+                ]}
+            if req["path"] == "/xl/movie.srt":
+                return 200, {}, make_srt(["测试中文字幕"], encoding="gbk")
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        xl_base["url"] = xl.url
+        cfg = self.make_cfg(
+            MEDIA_PATHS=str(self.media),
+            SUBTITLE_PROVIDERS="xunlei",
+            EMBY_URL=lime.url, EMBY_API_KEY="lime-ish-key",
+            EMBY_LIBRARIES="Movies", EMBY_REFRESH="true",
+        )
+        cfg.validate()
+        http = http_client()
+        emby = EmbyClient(cfg.emby_url, cfg.emby_api_key, http, LOG)
+        providers = [XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)]
+        st = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, providers, emby, st).run()
+
+        self.assertEqual(stats.emby_items, 0)
+        self.assertEqual(stats.scanned_items, 1)
+        self.assertEqual(stats.downloaded, 1)
+        out = media_file.with_name("测试电影 (2020).zh-CN.srt")
+        self.assertTrue(out.is_file())
+        self.assertIn("测试中文字幕", out.read_text(encoding="utf-8"))
+        # 只探测一页即回退本地扫描，不拉取全库；下载后仍调用 Emby 刷新
+        self.assertEqual(state["items_calls"], 1)
+        self.assertEqual(state["refresh_calls"], 1)
+        st.close()
 
 
 if __name__ == "__main__":

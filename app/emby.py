@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -22,6 +23,30 @@ def _as_int(value: Any) -> Optional[int]:
         return int(float(value))
     except (TypeError, ValueError):
         return None
+
+
+_WIN_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_local_path(value: Any) -> bool:
+    """是否为本地文件系统路径（排除 http(s) 流地址；兼容 Windows / UNC 路径）。"""
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if not s:
+        return False
+    if s.lower().startswith(("http://", "https://")):
+        return False
+    return s.startswith("/") or s.startswith("\\\\") or bool(_WIN_PATH_RE.match(s))
+
+
+def _raw_has_local_path(raw: dict) -> bool:
+    if _is_local_path(raw.get("Path")):
+        return True
+    for ms in raw.get("MediaSources") or []:
+        if isinstance(ms, dict) and _is_local_path(ms.get("Path")):
+            return True
+    return False
 
 
 def _norm_imdb(raw: Any) -> Optional[str]:
@@ -102,14 +127,38 @@ class EmbyClient:
         if self.logger:
             self.logger.debug("Emby 媒体库: %s", ", ".join(f"{lib.get('Name')}({lib.get('CollectionType') or 'mixed'})" for lib in selected) or "无")
 
+        eligible = [
+            lib for lib in selected
+            if str(lib.get("CollectionType") or "").lower() not in _SKIP_COLLECTION_TYPES
+            and (lib.get("ItemId") or lib.get("Id"))
+        ]
+
+        # 探测：部分兼容服务器（如 LiMe）的 Emby API 不返回本地文件路径（Path 为空，
+        # MediaSources 里只有 http 流地址），无法按路径匹配本地文件。此时直接回退到
+        # 本地扫描 MEDIA_PATHS（Emby 仅保留“下载后刷新媒体库”的作用），避免白拉数万条目。
+        if eligible:
+            first_id = eligible[0].get("ItemId") or eligible[0].get("Id")
+            probe = self._get("/Items", {
+                "ParentId": str(first_id),
+                "Recursive": "true",
+                "IncludeItemTypes": "Movie,Episode",
+                "Fields": _ITEM_FIELDS,
+                "Limit": 20,
+                "StartIndex": 0,
+            })
+            probe_items = probe.get("Items") if isinstance(probe, dict) else None
+            if isinstance(probe_items, list):
+                probe_items = [x for x in probe_items if isinstance(x, dict)]
+                if probe_items and not any(_raw_has_local_path(it) for it in probe_items):
+                    self.logger.warning(
+                        "Emby 接口未返回本地文件路径（可能是 LiMe 等兼容服务器或权限受限）："
+                        "跳过 Emby 元数据，将只使用 MEDIA_PATHS 本地扫描；Emby 仅用于下载后刷新媒体库"
+                    )
+                    return []
+
         raw_items: list[dict] = []
-        for lib in selected:
-            ctype = str(lib.get("CollectionType") or "").lower()
-            if ctype in _SKIP_COLLECTION_TYPES:
-                continue
+        for lib in eligible:
             parent_id = lib.get("ItemId") or lib.get("Id")
-            if not parent_id:
-                continue
             fetched = self._fetch_paged("Movie,Episode", str(parent_id), _ITEM_FIELDS)
             raw_items.extend(fetched)
 
@@ -197,12 +246,12 @@ class EmbyClient:
         if itype not in ("movie", "episode"):
             return None
         path = raw.get("Path")
-        if not isinstance(path, str) or not path.strip():
+        if not _is_local_path(path):
             path = None
             sources = raw.get("MediaSources")
             if isinstance(sources, list):
                 for ms in sources:
-                    if isinstance(ms, dict) and isinstance(ms.get("Path"), str) and ms.get("Path").strip():
+                    if isinstance(ms, dict) and _is_local_path(ms.get("Path")):
                         path = ms["Path"]
                         break
         if not path:

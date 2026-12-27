@@ -91,6 +91,12 @@ class TestQueries(unittest.TestCase):
         )
         self.assertEqual(p._queries(item), ["庆余年 S02E05", "Joy of Life S02E05"])
 
+    def test_config_default_api_url(self):
+        from app.config import Config
+        from app.providers.xunlei import XUNLEI_API_URL
+        self.assertEqual(XUNLEI_API_URL, "https://api-shoulei-ssl.xunlei.com/oracle/subtitle")
+        self.assertEqual(Config.from_env({}).xunlei_api_url, XUNLEI_API_URL)
+
     def test_queries_limited(self):
         p = _provider(max_queries=1)
         self.assertEqual(p._queries(MOVIE), ["盗梦空间 (2010).strm"])

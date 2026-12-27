@@ -150,6 +150,7 @@ docker run -d --name emby-subtitle --restart unless-stopped \
 | `EMBY_LIBRARIES` | 空 | 只处理指定媒体库，填名称或 ID，分号/换行分隔；留空处理全部影视库 |
 | `EMBY_PATH_MAPPING` | 空 | Emby 路径 → 容器内路径映射，分号分隔，最长前缀优先。例：`/volume1/media=/mnt/media`；也兼容 Windows 反斜杠路径：`D:\Media=/mnt/media` |
 | `EMBY_REFRESH` | `true` | 有新字幕写入后调用 `POST /Library/Refresh` |
+| `EMBY_REFRESH_BATCH` | `100` | 每新增多少条字幕就调用一次 Emby 刷新（`0` = 仅在每轮同步结束时刷新一次）；大库首次补字幕时便于媒体库逐步看到新字幕 |
 | `MEDIA_PATHS` | 空 | 容器内媒体目录（分号/换行分隔）。设置后会直接扫描视频与 `.strm`；留空则只用 Emby 返回的路径 |
 | `SKIP_SAMPLE_FILES` | `true` | 跳过文件名含 `sample` / `trailer` / `preview` 的文件，以及 `Extras`、`Featurettes`、`Trailers`、`Samples`、`花絮` 等目录 |
 
@@ -158,6 +159,7 @@ docker run -d --name emby-subtitle --restart unless-stopped \
 - 设置了 `MEDIA_PATHS`：以本地扫描为准，逐个文件按路径合并 Emby 元数据（片名、年份、时长、已有字幕流）；Emby 中路径映射后存在、但不在扫描范围内的文件也会被补充处理。
 - 未设置 `MEDIA_PATHS`、只设置 Emby：处理 Emby 返回且容器内存在对应文件的条目；映射后不存在的文件会计入“本地缺失”并给出提示。
 - 两者都未设置：配置错误（退出码 2）。
+- 兼容性提示：部分兼容服务器（例如 **LiMe**）的 Emby API 不返回本地文件路径（`Path` 为空，`MediaSources` 只有 http 流地址）。程序检测到后会跳过 Emby 元数据、自动改用 `MEDIA_PATHS` 本地扫描（根据文件夹/文件名解析片名、年份、季集），并保留下载后的 `Library/Refresh` 刷新调用。这类服务器请务必配置 `MEDIA_PATHS`，且字幕依据同目录外挂文件判断（无法读取内置字幕流）。
 
 ### 字幕规则
 
@@ -206,7 +208,7 @@ docker run -d --name emby-subtitle --restart unless-stopped \
 | `ASSRT_TOKEN` | 空 | 伪射手 API Token（assrt.net 用户面板获取）；不填则不启用伪射手 |
 | `ASSRT_API_BASE` | `https://api.assrt.net/v1` | 伪射手 API 地址；只写域名时自动补 `/v1`。备用：`http://api.makedie.me/v1`（明文 HTTP，谨慎使用） |
 | `ASSRT_REQUESTS_PER_MINUTE` | `18` | 自限速（官方配额为每 Token+IP 每分钟 20 次）；收到配额超限（30900 / 429）会停用伪射手本轮剩余请求 |
-| `XUNLEI_API_URL` | `https://api.shoulei-ssl.xunlei.com/oracle/subtitle` | 迅雷字幕接口（一般无需修改） |
+| `XUNLEI_API_URL` | `https://api-shoulei-ssl.xunlei.com/oracle/subtitle` | 迅雷字幕接口（一般无需修改） |
 
 #### 迅雷字幕（无需账号）
 
