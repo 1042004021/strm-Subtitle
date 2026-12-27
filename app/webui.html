@@ -308,7 +308,7 @@
         <div>
           <div class="label">媒体库字幕覆盖情况（最近一次扫描快照）</div>
           <div class="hero-title" style="font-size:18px">缺失字幕的影片 / 剧集一览</div>
-          <div class="hero-sub">可直接查看缺失语言、单条重试、手动搜索下载或上传本地字幕；点击卡片查看详情与手动操作。</div>
+          <div class="hero-sub">可直接查看缺失语言、重试、手动搜索下载或上传本地字幕；同一部剧的所有集合并为一张卡片，点击卡片查看各集状态并逐集操作。</div>
         </div>
         <div class="pills" id="libLangDist" style="justify-content:flex-end; max-width:520px"></div>
       </div>
@@ -320,7 +320,7 @@
       <div class="stat"><div class="k">缺失字幕</div><div id="libMissing" class="v amber">—</div></div>
       <div class="stat"><div class="k">已有字幕</div><div id="libHave" class="v green">—</div></div>
       <div class="stat"><div class="k">电影</div><div id="libMovies" class="v blue">—</div></div>
-      <div class="stat"><div class="k">剧集</div><div id="libEpisodes" class="v purple">—</div></div>
+      <div class="stat"><div class="k">剧集（集数）</div><div id="libEpisodes" class="v purple">—</div></div>
     </section>
 
     <section class="card" style="margin-bottom:14px">
@@ -335,7 +335,7 @@
           <select id="libKind">
             <option value="">全部类型</option>
             <option value="movie">电影</option>
-            <option value="episode">剧集</option>
+            <option value="episode">剧集（按剧分组）</option>
           </select>
           <select id="libLang"><option value="">全部缺失语言</option></select>
         </div>
@@ -449,8 +449,18 @@
         <div id="modalPills" class="pills" style="margin-top:8px"></div>
       </div>
       <div class="modal-actions">
+        <button id="modalBack" class="hidden">← 返回剧集</button>
         <button id="modalRetry" class="primary">自动重试</button>
         <button id="modalClose">关闭</button>
+      </div>
+    </div>
+    <div id="modalSeries" class="hidden">
+      <div id="modalSeriesInfo" class="hint" style="margin:6px 0 10px"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>集</th><th>语言状态</th><th>尝试状态</th><th>最近尝试</th><th>操作</th></tr></thead>
+          <tbody id="modalSeriesRows"><tr><td colspan="5" class="empty">暂无</td></tr></tbody>
+        </table>
       </div>
     </div>
     <div class="modal-grid">
@@ -499,7 +509,7 @@
 (function () {
   'use strict';
   var S = { tab: 'downloads', offset: 0, limit: 20, total: 0, data: null, serverOffset: 0, tick: 0, langSig: '', busy: false, view: 'overview' };
-  var L = { offset: 0, limit: 20, total: 0, summary: {}, modalPath: '', modalItem: null };
+  var L = { offset: 0, limit: 20, total: 0, mediaTotal: 0, summary: {}, cards: {}, modalPath: '', modalItem: null, modalMode: '', seriesCardId: '', retryBusy: false, retryToken: 0 };
   function $(id) { return document.getElementById(id); }
   function esc(v) {
     return String(v === null || v === undefined ? '' : v).replace(/[&<>"']/g, function (c) {
@@ -826,33 +836,83 @@
   }
 
   /* ====================== 媒体库 ====================== */
+  function seasonLabel(seasons) {
+    if (!seasons || !seasons.length) return '';
+    if (seasons.length === 1) return '第 ' + seasons[0] + ' 季';
+    return '第 ' + seasons[0] + '–' + seasons[seasons.length - 1] + ' 季';
+  }
+  function seriesLangPills(it) {
+    var miss = it.missing_by_lang || {};
+    var have = it.existing_by_lang || {};
+    var html = '';
+    var ordered = (it.missing || []).slice();
+    Object.keys(miss).forEach(function (l) { if (ordered.indexOf(l) < 0) ordered.push(l); });
+    ordered.forEach(function (l) {
+      if (!miss[l]) return;
+      html += '<span class="pill miss" title="缺失 ' + esc(langName(l)) + '（' + miss[l] + ' 集）">缺 ' + esc(langName(l)) + ' ' + miss[l] + ' 集</span>';
+    });
+    (it.existing || []).forEach(function (l) {
+      if (miss[l] || !have[l]) return;
+      html += '<span class="pill have" title="已有 ' + esc(langName(l)) + '（' + have[l] + ' 集）">' + esc(langName(l)) + ' ' + have[l] + ' 集</span>';
+    });
+    return html || '<span class="pill st-ok">字幕齐全</span>';
+  }
+  function seriesCardHtml(it) {
+    var st = AT_STATE[it.attempt_state] || AT_STATE.pending;
+    var title = itemLabel(it);
+    var subBits = [];
+    if (it.original_title && it.original_title !== it.title) subBits.push(it.original_title);
+    var sl = seasonLabel(it.seasons);
+    if (sl) subBits.push(sl);
+    subBits.push('共 ' + (it.episode_total || (it.episodes || []).length) + ' 集');
+    if (it.missing_episodes) subBits.push('缺 ' + it.missing_episodes + ' 集');
+    var posterUrl = '/api/poster?path=' + encodeURIComponent(it.path);
+    return '<article class="media-card" data-card="' + esc(it.card_id) + '">' +
+      '<div class="poster">' +
+        '<div class="poster-fallback episode"><span class="fb-kind">剧集</span>' +
+        '<span class="fb-title">' + esc(it.title) + '</span><span class="fb-year">共 ' + (it.episode_total || 0) + ' 集</span></div>' +
+        '<img loading="lazy" alt="" src="' + posterUrl + '" onerror="this.style.display=\'none\'">' +
+        '<div class="poster-top"><span class="chip">剧集 ' + esc(sl || ('共 ' + (it.episode_total || 0) + ' 集')) + '</span>' +
+        '<span class="chip ' + st[0] + '">' + esc(st[1]) + '</span></div>' +
+      '</div>' +
+      '<div class="card-body">' +
+        '<div class="card-title" title="' + esc(title) + '">' + esc(title) + '</div>' +
+        '<div class="card-sub" title="' + esc(subBits.join(' · ')) + '">' + esc(subBits.join(' · ')) + '</div>' +
+        '<div class="card-langs">' + seriesLangPills(it) + '</div>' +
+        '<div class="card-actions">' +
+          '<button class="small" data-op="series" data-card="' + esc(it.card_id) + '">查看集数 / 手动</button>' +
+          '<button class="small" data-op="retry-series" data-card="' + esc(it.card_id) + '"' + (it.missing_episodes ? '' : ' disabled') + '>重试缺失</button>' +
+        '</div>' +
+      '</div></article>';
+  }
   function renderLibCards(items) {
     var grid = $('libGrid');
+    L.cards = {};
     if (!items.length) {
       grid.innerHTML = '<div class="lib-empty">没有符合条件的媒体条目<br><span class="small">若媒体库为空，请点击右上角“同步媒体库”完成一次扫描（或在后台等待首轮同步）</span></div>';
       return;
     }
+    items.forEach(function (it) { if (it.card_id) L.cards[it.card_id] = it; });
     grid.innerHTML = items.map(function (it) {
+      if (it.is_series) return seriesCardHtml(it);
       var st = AT_STATE[it.attempt_state] || AT_STATE.pending;
-      var isEp = it.kind === 'episode';
-      var kindTxt = isEp ? '剧集' : '电影';
+      var kindTxt = '电影';
       var title = itemLabel(it);
       var subBits = [];
       if (it.original_title && it.original_title !== it.title) subBits.push(it.original_title);
-      if (isEp) subBits.push('第 ' + (it.season === null || it.season === undefined ? '?' : it.season) + ' 季 第 ' + (it.episode === null || it.episode === undefined ? '?' : it.episode) + ' 集');
-      else if (it.year) subBits.push(String(it.year));
+      if (it.year) subBits.push(String(it.year));
       var langs = '';
       (it.missing || []).forEach(function (l) { langs += '<span class="pill miss" title="缺失 ' + esc(l) + '">缺 ' + esc(langName(l)) + '</span>'; });
       (it.existing || []).forEach(function (l) { langs += '<span class="pill have" title="已有 ' + esc(l) + '">' + esc(langName(l)) + '</span>'; });
       if (!(it.missing || []).length) langs = '<span class="pill st-ok">字幕齐全</span>';
-      var fbYear = isEp ? epTag(it) : (it.year ? String(it.year) : '');
+      var fbYear = it.year ? String(it.year) : '';
       var posterUrl = '/api/poster?path=' + encodeURIComponent(it.path);
-      return '<article class="media-card" data-path="' + esc(it.path) + '">' +
+      return '<article class="media-card" data-card="' + esc(it.card_id) + '">' +
         '<div class="poster">' +
-          '<div class="poster-fallback' + (isEp ? ' episode' : '') + '"><span class="fb-kind">' + kindTxt + '</span>' +
+          '<div class="poster-fallback"><span class="fb-kind">' + kindTxt + '</span>' +
           '<span class="fb-title">' + esc(it.title) + '</span><span class="fb-year">' + esc(fbYear) + '</span></div>' +
           '<img loading="lazy" alt="" src="' + posterUrl + '" onerror="this.style.display=\'none\'">' +
-          '<div class="poster-top"><span class="chip">' + kindTxt + (isEp ? ' ' + epTag(it) : (it.year ? ' ' + it.year : '')) + '</span>' +
+          '<div class="poster-top"><span class="chip">' + kindTxt + (it.year ? ' ' + it.year : '') + '</span>' +
           '<span class="chip ' + st[0] + '">' + esc(st[1]) + '</span></div>' +
         '</div>' +
         '<div class="card-body">' +
@@ -860,7 +920,7 @@
           '<div class="card-sub" title="' + esc(subBits.join(' · ')) + '">' + esc(subBits.join(' · ') || baseName(it.path)) + '</div>' +
           '<div class="card-langs">' + langs + '</div>' +
           '<div class="card-actions">' +
-            '<button class="small" data-op="detail" data-path="' + esc(it.path) + '">详情 / 手动</button>' +
+            '<button class="small" data-op="detail" data-card="' + esc(it.card_id) + '">详情 / 手动</button>' +
             '<button class="small" data-op="retry" data-path="' + esc(it.path) + '">重试</button>' +
           '</div>' +
         '</div></article>';
@@ -869,7 +929,9 @@
   function renderLibPager() {
     var from = L.total ? L.offset + 1 : 0;
     var to = Math.min(L.offset + L.limit, L.total);
-    $('libPageInfo').textContent = '第 ' + from + '–' + to + ' 条 / 共 ' + L.total.toLocaleString() + ' 条';
+    var info = '第 ' + from + '–' + to + ' 个 / 共 ' + L.total.toLocaleString() + ' 个';
+    if (L.mediaTotal && L.mediaTotal !== L.total) info += '（媒体文件 ' + L.mediaTotal.toLocaleString() + ' 个，剧集已按剧合并）';
+    $('libPageInfo').textContent = info;
     $('libPrev').disabled = L.offset <= 0;
     $('libNext').disabled = L.offset + L.limit >= L.total;
   }
@@ -886,6 +948,7 @@
       if (!res.ok) throw new Error('HTTP ' + res.status);
       var data = await res.json();
       L.total = data.total || 0;
+      L.mediaTotal = data.media_total || 0;
       if (L.offset >= L.total && L.offset > 0) {
         L.offset = Math.max(0, Math.floor((L.total - 1) / L.limit) * L.limit);
         return loadLibrary();
@@ -904,13 +967,14 @@
       var r = await postJson('/api/item/retry', { path: path });
       toast(r.message || (r.ok ? '已重试' : '重试失败'), !r.ok);
       await loadStatus();
-      if (L.modalPath === path && !$('modal').classList.contains('hidden')) await loadModal(path);
+      if (L.modalPath === path && !$('modal').classList.contains('hidden')) await loadModal(path, !!L.seriesCardId);
       await loadLibrary();
       await loadOverviewList();
     } catch (e) {
       toast('重试失败：' + e.message, true);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = origText; }
+      if (btn && btn !== $('modalRetry')) { btn.disabled = false; btn.textContent = origText; }
+      syncModalRetry();
     }
   }
 
@@ -969,12 +1033,135 @@
     $('upResult').className = 'ms-result muted small';
     $('msKeyword').value = '';
     $('upFile').value = '';
+    setModalMode('detail');
+    syncModalRetry();
   }
-  async function loadModal(path) {
+
+  /* ====================== 剧集分组弹窗 ====================== */
+  function setModalMode(mode) {
+    var grid = document.querySelector('#modal .modal-grid');
+    if (grid) grid.classList.toggle('hidden', mode === 'series');
+    $('modalSeries').classList.toggle('hidden', mode !== 'series');
+    $('modalBack').classList.toggle('hidden', !(mode === 'detail' && L.seriesCardId));
+  }
+  function syncModalRetry() {
+    var b = $('modalRetry');
+    if (L.modalMode === 'series') {
+      var card = L.cards[L.seriesCardId];
+      var n = card ? (card.missing_episodes || 0) : 0;
+      b.textContent = n ? '重试缺失（' + n + ' 集）' : '重试缺失';
+      b.disabled = !n || !!L.retryBusy;
+    } else {
+      b.textContent = '自动重试';
+      b.disabled = !!L.retryBusy;
+    }
+  }
+  function renderSeriesRows(card) {
+    var rows = card.episodes || [];
+    $('modalSeriesRows').innerHTML = rows.length ? rows.map(function (ep) {
+      var st = AT_STATE[ep.attempt_state] || AT_STATE.pending;
+      var lp = '';
+      (ep.missing || []).forEach(function (l) { lp += '<span class="pill miss" title="缺失 ' + esc(langName(l)) + '">缺 ' + esc(langName(l)) + '</span>'; });
+      (ep.existing || []).forEach(function (l) { lp += '<span class="pill have" title="已有 ' + esc(langName(l)) + '">' + esc(langName(l)) + '</span>'; });
+      if (!(ep.missing || []).length) lp = '<span class="pill st-ok">字幕齐全</span>' + lp;
+      return '<tr data-ep-path="' + esc(ep.path) + '">' +
+        '<td class="nowrap"><b>' + esc(epTag(ep)) + '</b></td>' +
+        '<td>' + lp + '</td>' +
+        '<td><span class="pill ' + st[0] + '">' + esc(st[1]) + '</span></td>' +
+        '<td class="nowrap">' + esc(fmtTime(ep.last_attempt_at)) + '</td>' +
+        '<td class="nowrap"><button class="small" data-ep-detail="' + esc(ep.path) + '">详情 / 手动</button>' +
+          ((ep.missing || []).length ? ' <button class="small" data-ep-retry="' + esc(ep.path) + '">重试</button>' : '') + '</td></tr>';
+    }).join('') : '<tr><td colspan="5" class="empty">暂无剧集</td></tr>';
+  }
+  function openSeriesModal(cardId) {
+    var card = L.cards[cardId];
+    if (!card || !card.is_series) return;
+    L.seriesCardId = cardId;
+    L.modalPath = '';
+    L.modalItem = null;
+    L.modalMode = 'series';
+    $('modal').classList.remove('hidden');
+    $('modalTitle').textContent = itemLabel(card) + (card.original_title && card.original_title !== card.title ? ' / ' + card.original_title : '');
+    var sl = seasonLabel(card.seasons);
+    var bits = ['剧集', '共 ' + (card.episode_total || 0) + ' 集'];
+    if (sl) bits.push(sl);
+    if (card.missing_episodes) bits.push('缺失 ' + card.missing_episodes + ' 集');
+    $('modalPath').textContent = bits.join(' · ') + ' · ' + dirName(card.path);
+    var miss = card.missing_by_lang || {};
+    var have = card.existing_by_lang || {};
+    var pills = '';
+    (card.missing || []).forEach(function (l) {
+      if (miss[l]) pills += '<span class="pill miss">缺 ' + esc(langName(l)) + ' ' + miss[l] + ' 集</span>';
+    });
+    (card.existing || []).forEach(function (l) {
+      if (!miss[l] && have[l]) pills += '<span class="pill have">' + esc(langName(l)) + ' ' + have[l] + ' 集</span>';
+    });
+    var st = AT_STATE[card.attempt_state] || AT_STATE.pending;
+    pills += '<span class="pill ' + st[0] + '">' + esc(st[1]) + '</span>';
+    $('modalPills').innerHTML = pills;
+    $('modalSeriesInfo').textContent = '共 ' + (card.episodes || []).length + ' 集；点击每集「详情 / 手动」查看已有字幕文件、尝试记录、下载历史，并可手动搜索或上传；点「重试缺失（' + (card.missing_episodes || 0) + ' 集）」依次重试全部缺失集。';
+    renderSeriesRows(card);
+    setModalMode('series');
+    syncModalRetry();
+  }
+  async function retrySeriesPaths(cardId, paths, btn, btnOrig) {
+    if (L.retryBusy || !paths.length) return;
+    if (paths.length > 3 && !window.confirm('将依次重试 ' + paths.length + ' 集缺失字幕，可能需要较长时间（伪射手有速率限制），继续？')) return;
+    L.retryBusy = true;
+    var token = ++L.retryToken;
+    if (btn) {
+      if (btnOrig === undefined) btnOrig = btn.textContent;
+      btn.disabled = true;
+    }
+    syncModalRetry();
+    if (btn) btn.disabled = true;
+    var counts = { ok: 0, none: 0, fail: 0 };
+    try {
+      for (var i = 0; i < paths.length; i++) {
+        if (L.retryToken !== token) return;
+        if (btn) btn.textContent = '重试中 ' + (i + 1) + '/' + paths.length + '…';
+        var r = await postJson('/api/item/retry', { path: paths[i] });
+        if (r.ok && r.outcome === 'downloaded') counts.ok += 1;
+        else if (r.ok) counts.none += 1;
+        else counts.fail += 1;
+        if (paths.length === 1) toast(r.message || (r.ok ? '已重试' : '重试失败'), !r.ok);
+      }
+      if (L.retryToken !== token) return;
+      if (paths.length > 1) {
+        toast('重试完成：成功下载 ' + counts.ok + ' 集' + (counts.none ? '，无结果/已有 ' + counts.none + ' 集' : '') + (counts.fail ? '，失败 ' + counts.fail + ' 集' : ''), counts.fail > 0 && !counts.ok);
+      }
+      await loadStatus();
+      await loadLibrary();
+      await loadOverviewList();
+      if (L.modalMode === 'series' && L.seriesCardId === cardId) {
+        if (L.cards[cardId]) openSeriesModal(cardId);
+        else { closeModal(); toast('该剧集在当前筛选下已没有符合的条目', false); }
+      }
+    } catch (e) {
+      toast('重试失败：' + e.message, true);
+    } finally {
+      L.retryBusy = false;
+      if (btn && btn !== $('modalRetry')) { btn.disabled = false; btn.textContent = btnOrig || '重试'; }
+      syncModalRetry();
+    }
+  }
+  function retrySeriesCard(cardId, btn) {
+    var card = L.cards[cardId];
+    if (!card) return;
+    var paths = (card.episodes || []).filter(function (ep) { return (ep.missing || []).length; }).map(function (ep) { return ep.path; });
+    if (!paths.length) { toast('该剧集没有缺失字幕的集', false); return; }
+    retrySeriesPaths(cardId, paths, btn, btn ? btn.textContent : undefined);
+  }
+  async function loadModal(path, keepSeries) {
+    if (!keepSeries) L.seriesCardId = '';
     L.modalPath = path;
+    L.modalMode = 'detail';
+    setModalMode('detail');
+    syncModalRetry();
     $('modal').classList.remove('hidden');
     $('modalTitle').textContent = '加载中…';
     $('modalPath').textContent = path;
+    $('modalPills').innerHTML = '';
     try {
       var res = await fetch('/api/item?path=' + encodeURIComponent(path), { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -988,6 +1175,9 @@
     $('modal').classList.add('hidden');
     L.modalPath = '';
     L.modalItem = null;
+    L.modalMode = '';
+    L.seriesCardId = '';
+    L.retryToken += 1;
   }
 
   async function doManualSearch() {
@@ -1042,7 +1232,7 @@
       toast(r.message || (r.ok ? '已下载' : '下载失败'), !r.ok);
       if (r.ok) {
         await loadStatus();
-        await loadModal(L.modalPath);
+        await loadModal(L.modalPath, !!L.seriesCardId);
         await loadLibrary();
         await loadOverviewList();
       } else {
@@ -1076,7 +1266,7 @@
       toast(r.message || (r.ok ? '已录入' : '录入失败'), !r.ok);
       if (r.ok) {
         await loadStatus();
-        await loadModal(L.modalPath);
+        await loadModal(L.modalPath, !!L.seriesCardId);
         await loadOverlaySafe();
       } else {
         box.innerHTML = '<span style="color:#ff9cb0">' + esc(r.message || '录入失败') + '</span>';
@@ -1284,13 +1474,24 @@
   $('libGrid').addEventListener('click', function (ev) {
     var btn = ev.target.closest('button[data-op]');
     if (btn) {
-      var path = btn.getAttribute('data-path');
-      if (btn.getAttribute('data-op') === 'retry') retryItem(path, btn);
-      else loadModal(path);
+      var op = btn.getAttribute('data-op');
+      if (op === 'retry') retryItem(btn.getAttribute('data-path'), btn);
+      else if (op === 'series') openSeriesModal(btn.getAttribute('data-card'));
+      else if (op === 'retry-series') retrySeriesCard(btn.getAttribute('data-card'), btn);
+      else {
+        var c = L.cards[btn.getAttribute('data-card')];
+        if (c && c.is_series) openSeriesModal(c.card_id);
+        else loadModal(c ? c.path : btn.getAttribute('data-path'));
+      }
       return;
     }
-    var card = ev.target.closest('.media-card');
-    if (card) loadModal(card.getAttribute('data-path'));
+    var cardEl = ev.target.closest('.media-card');
+    if (cardEl) {
+      var card = L.cards[cardEl.getAttribute('data-card')];
+      if (!card) return;
+      if (card.is_series) openSeriesModal(card.card_id);
+      else loadModal(card.path);
+    }
   });
 
   $('modalClose').addEventListener('click', closeModal);
@@ -1298,8 +1499,21 @@
     if (ev.target && ev.target.getAttribute && ev.target.getAttribute('data-close')) closeModal();
   });
   document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && !$('modal').classList.contains('hidden')) closeModal(); });
+  $('modalBack').addEventListener('click', function () {
+    var id = L.seriesCardId;
+    if (!id) return;
+    if (L.cards[id]) openSeriesModal(id);
+    else { closeModal(); toast('该剧集在当前筛选下已没有符合的条目', false); loadLibrary(); }
+  });
   $('modalRetry').addEventListener('click', function () {
-    if (L.modalPath) retryItem(L.modalPath, $('modalRetry'));
+    if (L.modalMode === 'series' && L.seriesCardId) retrySeriesCard(L.seriesCardId, $('modalRetry'));
+    else if (L.modalPath) retryItem(L.modalPath, $('modalRetry'));
+  });
+  $('modalSeriesRows').addEventListener('click', function (ev) {
+    var dbtn = ev.target.closest('button[data-ep-detail]');
+    if (dbtn) { loadModal(dbtn.getAttribute('data-ep-detail'), true); return; }
+    var rbtn = ev.target.closest('button[data-ep-retry]');
+    if (rbtn && L.seriesCardId) retrySeriesPaths(L.seriesCardId, [rbtn.getAttribute('data-ep-retry')], rbtn, '重试');
   });
   $('msSearchBtn').addEventListener('click', doManualSearch);
   $('msKeyword').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') doManualSearch(); });

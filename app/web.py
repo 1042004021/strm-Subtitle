@@ -308,39 +308,173 @@ def _media_brief(row: sqlite3.Row, attempts: dict[str, dict[str, Any]]) -> dict[
     }
 
 
+def _year_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _series_key(title: Any) -> str:
+    """剧集分组键：剧名去首尾空白、压缩空白并忽略大小写。
+
+    同一部剧各季/各集解析出的年份可能不一致（例如文件名里的年份），因此不把年份放进分组键，
+    避免同一部剧被拆成多张卡片；年份仅用于展示（取最早的非空年份）。
+    """
+    return " ".join(str(title or "").split()).casefold()
+
+
+def _series_card(key: str, episodes: list[dict[str, Any]]) -> dict[str, Any]:
+    """把同一部剧的全部集数聚合为一张卡片（episodes 需已按季/集排序）。"""
+    missing_order: list[str] = []
+    existing_order: list[str] = []
+    missing_by_lang: dict[str, int] = {}
+    existing_by_lang: dict[str, int] = {}
+    states: list[str] = []
+    last_attempt: Optional[float] = None
+    updated_at = 0.0
+    for ep in episodes:
+        for lang in ep["existing"]:
+            existing_by_lang[lang] = existing_by_lang.get(lang, 0) + 1
+            if lang not in existing_order:
+                existing_order.append(lang)
+        for lang in ep["missing"]:
+            missing_by_lang[lang] = missing_by_lang.get(lang, 0) + 1
+            if lang not in missing_order:
+                missing_order.append(lang)
+        if ep["missing"]:
+            states.append(ep["attempt_state"])
+            if ep["last_attempt_at"] is not None:
+                last_attempt = ep["last_attempt_at"] if last_attempt is None else max(last_attempt, ep["last_attempt_at"])
+        updated_at = max(updated_at, float(ep.get("updated_at") or 0))
+    if not states:
+        state = "ok"
+    elif any(s == "failed" for s in states):
+        state = "failed"
+    elif all(s == "no_result" for s in states):
+        state = "no_result"
+    else:
+        state = "pending"
+    first = episodes[0]
+    title = next((ep.get("title") for ep in episodes if ep.get("title")), first.get("title") or "")
+    original = next((ep.get("original_title") for ep in episodes if ep.get("original_title")), first.get("original_title"))
+    years = [int(ep["year"]) for ep in episodes if ep.get("year") is not None]
+    year = min(years) if years else None
+    missing_eps = sum(1 for ep in episodes if ep["missing"])
+    return {
+        "card_id": "series:" + key,
+        "kind": "series",
+        "is_series": True,
+        "path": first["path"],
+        "title": title,
+        "original_title": original,
+        "year": year,
+        "season": None,
+        "episode": None,
+        "episodes": episodes,
+        "episode_total": len(episodes),
+        "missing_episodes": missing_eps,
+        "have_episodes": len(episodes) - missing_eps,
+        "seasons": sorted({ep["season"] for ep in episodes if ep.get("season") is not None}),
+        "existing": existing_order,
+        "missing": missing_order,
+        "missing_by_lang": missing_by_lang,
+        "existing_by_lang": existing_by_lang,
+        "unlabeled": any(bool(ep.get("unlabeled")) for ep in episodes),
+        "updated_at": updated_at,
+        "attempt_state": state,
+        "last_attempt_at": last_attempt,
+    }
+
+
+def _card_matches(card: dict[str, Any], *, q: str, status: str, kind: str, lang: str) -> bool:
+    """卡片级筛选：剧集卡片以其全部集数为整体判断。"""
+    is_series = bool(card.get("is_series"))
+    if kind == "movie" and is_series:
+        return False
+    if kind == "episode" and not is_series:
+        return False
+    members = card["episodes"] if is_series else [card]
+    if status == "missing" and not any(m["missing"] for m in members):
+        return False
+    if status == "have" and any(m["missing"] for m in members):
+        return False
+    if lang and not any(lang in (m["missing"] or []) for m in members):
+        return False
+    if q:
+        hit = False
+        for m in members:
+            if (q in str(m.get("title") or "").casefold()
+                    or q in str(m.get("original_title") or "").casefold()
+                    or q in str(m.get("path") or "").casefold()):
+                hit = True
+                break
+        if not hit:
+            return False
+    return True
+
+
 def _read_library(
     db_path: str, *, q: str = "", status: str = "missing", kind: str = "", lang: str = "",
     limit: int = 20, offset: int = 0,
 ) -> dict[str, Any]:
+    """媒体库卡片数据：电影独立成卡；剧集按「剧名 + 年份」聚合为一张卡片。
+
+    筛选条件（搜索词 / 缺失或已有 / 类型 / 缺失语言）以卡片内的全部成员为单位判断：
+    - 电影：该影片自身；
+    - 剧集：同一部剧的全部集数（只要有一集命中条件，卡片就包含该剧全部集数，统计口径一致）。
+    返回 total 为卡片数，media_total 为这些卡片包含的媒体文件（集/影片）数。
+    """
+    q_norm = q.strip().casefold()
+
     def fn(con: sqlite3.Connection) -> dict[str, Any]:
-        where: list[str] = []
-        args: list[Any] = []
-        if q:
-            like = _like(q)
-            where.append("(title LIKE ? ESCAPE '\\' OR original_title LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\')")
-            args.extend([like, like, like])
-        if status == "missing":
-            where.append("missing_langs != ''")
-        elif status == "have":
-            where.append("missing_langs = ''")
-        if kind in ("movie", "episode"):
-            where.append("kind = ?")
-            args.append(kind)
-        if lang:
-            where.append("(',' || missing_langs || ',') LIKE ?")
-            args.append(f"%,{lang},%")
-        wsql = (" WHERE " + " AND ".join(where)) if where else ""
-        total = con.execute(f"SELECT COUNT(*) FROM media{wsql}", args).fetchone()[0]
         rows = con.execute(
             "SELECT path, kind, title, original_title, year, season, episode, existing_langs, missing_langs, unlabeled, updated_at "
-            f"FROM media{wsql} ORDER BY (missing_langs = '') ASC, title COLLATE NOCASE ASC, season ASC, episode ASC, path ASC "
-            "LIMIT ? OFFSET ?",
-            [*args, limit, offset],
+            "FROM media"
         ).fetchall()
-        items = [_media_brief(r, _attempts_by_path(con, r["path"])) for r in rows]
-        return {"total": int(total), "items": items}
+        attempts_map: dict[str, dict[str, dict[str, Any]]] = {}
+        for r in con.execute(
+            "SELECT media_path, language, status, attempts, last_attempt_at, provider, error, subtitle_path FROM attempts"
+        ).fetchall():
+            attempts_map.setdefault(r["media_path"], {})[r["language"]] = dict(r)
 
-    return _db_read(db_path, fn) or {"total": 0, "items": []}
+        movies: list[dict[str, Any]] = []
+        series: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            brief = _media_brief(r, attempts_map.get(r["path"], {}))
+            if r["kind"] == "episode":
+                series.setdefault(_series_key(brief["title"]), []).append(brief)
+            else:
+                brief["card_id"] = r["path"]
+                movies.append(brief)
+
+        cards: list[dict[str, Any]] = []
+        for card in movies:
+            if _card_matches(card, q=q_norm, status=status, kind=kind, lang=lang):
+                cards.append(card)
+        for key, eps in series.items():
+            eps.sort(key=lambda ep: (
+                1 if ep["season"] is None else 0, ep["season"] if ep["season"] is not None else 0,
+                1 if ep["episode"] is None else 0, ep["episode"] if ep["episode"] is not None else 0,
+                ep["path"],
+            ))
+            card = _series_card(key, eps)
+            if _card_matches(card, q=q_norm, status=status, kind=kind, lang=lang):
+                cards.append(card)
+
+        cards.sort(key=lambda c: (
+            0 if c.get("missing") else 1,
+            str(c.get("title") or "").casefold(),
+            _year_int(c.get("year")),
+            0 if c.get("is_series") else 1,
+            str(c.get("card_id") or ""),
+        ))
+        total = len(cards)
+        media_total = sum(len(c["episodes"]) if c.get("is_series") else 1 for c in cards)
+        page = cards[offset: offset + limit] if limit and limit > 0 else []
+        return {"total": total, "media_total": media_total, "items": page}
+
+    return _db_read(db_path, fn) or {"total": 0, "media_total": 0, "items": []}
 
 
 def _read_item_detail(db_path: str, media_path: str) -> Optional[dict[str, Any]]:

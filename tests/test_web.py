@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -348,9 +349,13 @@ class TestLibraryData(WebCase):
         base = self.srv.url + "/api/library"
         code, _, data = get_json(base)
         self.assertEqual(code, 200)
+        # 卡片：Alpha A、Beta B、Show（剧集按剧聚合为一张卡片）
         self.assertEqual(data["total"], 3)
+        self.assertEqual(data["media_total"], 4)
         self.assertEqual([it["title"] for it in data["items"]], ["Alpha A", "Beta B", "Show"])
         a = data["items"][0]
+        self.assertEqual(a["kind"], "movie")
+        self.assertEqual(a["card_id"], a["path"])
         self.assertEqual(a["missing"], ["zh-cn", "zh-tw"])
         self.assertEqual(a["existing"], [])
         self.assertEqual(a["attempt_state"], "failed")
@@ -359,36 +364,199 @@ class TestLibraryData(WebCase):
         self.assertEqual(b["existing"], ["zh-cn"])
         self.assertEqual(b["attempt_state"], "pending")
         show = data["items"][2]
-        self.assertEqual((show["kind"], show["season"], show["episode"]), ("episode", 1, 1))
+        self.assertEqual((show["kind"], show["is_series"]), ("series", True))
+        self.assertEqual(show["path"], str(self.pe1))  # 首集路径用于海报/跳转
+        self.assertIsNone(show["season"])
+        self.assertIsNone(show["episode"])
+        self.assertEqual(show["episode_total"], 2)
+        self.assertEqual((show["missing_episodes"], show["have_episodes"]), (1, 1))
+        self.assertEqual(show["seasons"], [1])
+        self.assertEqual(show["missing"], ["zh-cn", "zh-tw"])
+        self.assertEqual(show["existing"], ["en", "zh-cn"])
+        self.assertEqual(show["missing_by_lang"], {"zh-cn": 1, "zh-tw": 1})
+        self.assertEqual(show["existing_by_lang"], {"zh-cn": 1, "en": 1})
+        # 卡片包含该剧全部集数（缺失的 E01 + 已有字幕的 E02），逐集详情可单独操作
+        eps = show["episodes"]
+        self.assertEqual([(e["season"], e["episode"], e["path"]) for e in eps],
+                         [(1, 1, str(self.pe1)), (1, 2, str(self.pe2))])
+        self.assertEqual((eps[0]["missing"], eps[0]["existing"], eps[0]["attempt_state"]),
+                         (["zh-cn", "zh-tw"], [], "pending"))
+        self.assertEqual((eps[1]["missing"], eps[1]["existing"], eps[1]["attempt_state"]),
+                         ([], ["en", "zh-cn"], "ok"))
         # 只尝试过 zh-cn（no_result），zh-tw 还没尝试过 → 仍算待处理
         self.assertEqual(show["attempt_state"], "pending")
 
+        # 分页按卡片计数：2 张卡片一页
         code, _, data = get_json(base + "?status=all&limit=2&offset=0")
-        self.assertEqual(data["total"], 4)
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(data["media_total"], 4)
         self.assertEqual([it["title"] for it in data["items"]], ["Alpha A", "Beta B"])
         code, _, data = get_json(base + "?status=all&limit=2&offset=2")
-        self.assertEqual([(it["title"], it["episode"]) for it in data["items"]], [("Show", 1), ("Show", 2)])
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(len(data["items"]), 1)
+        self.assertEqual((data["items"][0]["title"], data["items"][0]["kind"]), ("Show", "series"))
+        self.assertEqual(len(data["items"][0]["episodes"]), 2)
 
+        # 剧集状态按整部剧判断：Show 还有缺失集 → “已有字幕”筛选不包含它（当前夹具无完整条目）
         code, _, data = get_json(base + "?status=have")
-        self.assertEqual(data["total"], 1)
-        self.assertEqual(data["items"][0]["attempt_state"], "ok")
-        self.assertEqual(set(data["items"][0]["existing"]), {"zh-cn", "en"})
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(data["items"], [])
 
         code, _, data = get_json(base + "?status=all&kind=movie")
         self.assertEqual({it["title"] for it in data["items"]}, {"Alpha A", "Beta B"})
-        code, _, data = get_json(base + "?status=all&kind=episode")
         self.assertEqual(data["total"], 2)
+        code, _, data = get_json(base + "?status=all&kind=episode")
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["media_total"], 2)
+        self.assertEqual(data["items"][0]["kind"], "series")
 
+        # 语言筛选：只要该剧有一集缺这个语言，整张卡片（含全部集数）就命中
         code, _, data = get_json(base + "?lang=zh-cn")
         self.assertEqual({it["title"] for it in data["items"]}, {"Alpha A", "Show"})
         self.assertEqual(data["total"], 2)
+        self.assertEqual(data["media_total"], 3)
+        self.assertEqual(len(next(it for it in data["items"] if it["title"] == "Show")["episodes"]), 2)
         code, _, data = get_json(base + "?lang=zh-tw")
         self.assertEqual(data["total"], 3)
+        self.assertEqual(data["media_total"], 4)
         code, _, data = get_json(base + "?q=beta")
         self.assertEqual([it["title"] for it in data["items"]], ["Beta B"])
         code, _, data = get_json(base + "?status=missing&limit=9999")
         self.assertEqual(code, 200)
         self.assertEqual(data["total"], 3)
+
+    def test_series_grouping_multiseason_and_filters(self):
+        base = self.srv.url + "/api/library"
+        con = sqlite3.connect(self.cfg.db_path)
+        rows = []
+        ts = self.now
+
+        def ep(series, year, path, season, episode, existing, missing):
+            rows.append((path, "episode", series, None, year, season, episode, existing, missing, 0, 111, ts))
+
+        # Drama（两季 4 集）：S01E01 缺繁体；S01E02 简繁都缺；S02 两集齐全
+        for s, e, ex, mi in [
+            (1, 1, "zh-cn", "zh-tw"),
+            (1, 2, "", "zh-cn,zh-tw"),
+            (2, 1, "zh-cn,zh-tw", ""),
+            (2, 2, "zh-cn,zh-tw", ""),
+        ]:
+            ep("Drama", 2022, f"/tv/Drama/Season {s}/Drama.S0{s}E0{e}.mkv", s, e, ex, mi)
+        # Done（2 集齐全）
+        ep("Done", 2023, "/tv/Done/Season 1/Done.S01E01.mkv", 1, 1, "zh-cn,zh-tw", "")
+        ep("Done", 2023, "/tv/Done/Season 1/Done.S01E02.mkv", 1, 2, "zh-cn,zh-tw", "")
+        # Show 同名不同年份（夹具 Show 无年份 + 这里 2022 年）应合并为同一张剧集卡片，年份取最早非空年份
+        ep("Show", 2022, "/tv/Show (2022)/Season 1/Show.S01E01.mkv", 1, 1, "zh-cn", "zh-tw")
+        # 完整电影
+        rows.append(("/movies/Complete (2024).mkv", "movie", "Complete", None, 2024, None, None, "zh-cn,zh-tw", "", 0, 111, ts))
+        con.executemany(
+            "INSERT INTO media(path, kind, title, original_title, year, season, episode, existing_langs, missing_langs, unlabeled, scan_id, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        con.commit()
+        con.close()
+
+        # --- 全部剧集卡片（按剧名聚合整部剧，不按年份拆卡；缺失优先、再按标题排序） ---
+        code, _, data = get_json(base + "?status=all&kind=episode&limit=50")
+        self.assertEqual(data["total"], 3)  # Drama / Show（合并夹具 2 集 + 2022 年 1 集）/ Done
+        self.assertEqual(data["media_total"], 4 + 3 + 2)
+        cards = {it["card_id"]: it for it in data["items"]}
+        self.assertEqual([it["card_id"] for it in data["items"]],
+                         ["series:drama", "series:show", "series:done"])
+        drama = cards["series:drama"]
+        self.assertEqual(drama["kind"], "series")
+        self.assertEqual(drama["title"], "Drama")
+        self.assertEqual(drama["year"], 2022)
+        self.assertEqual(drama["episode_total"], 4)
+        self.assertEqual((drama["missing_episodes"], drama["have_episodes"]), (2, 2))
+        self.assertEqual(drama["seasons"], [1, 2])
+        self.assertEqual([(e["season"], e["episode"]) for e in drama["episodes"]], [(1, 1), (1, 2), (2, 1), (2, 2)])
+        self.assertEqual(drama["missing_by_lang"], {"zh-tw": 2, "zh-cn": 1})
+        self.assertEqual(drama["existing_by_lang"], {"zh-cn": 3, "zh-tw": 2})
+        self.assertEqual(drama["missing"], ["zh-tw", "zh-cn"])
+        self.assertEqual(drama["existing"], ["zh-cn", "zh-tw"])
+        # S01E01 只查过 zh-tw 无结果；S01E02 还没尝试 → 整剧仍为“待搜”
+        self.assertEqual(drama["attempt_state"], "pending")
+        done = cards["series:done"]
+        self.assertEqual((done["episode_total"], done["missing_episodes"], done["attempt_state"]), (2, 0, "ok"))
+        self.assertEqual((done["missing"], done["existing"]), ([], ["zh-cn", "zh-tw"]))
+        self.assertEqual(done["existing_by_lang"], {"zh-cn": 2, "zh-tw": 2})
+        show = cards["series:show"]
+        self.assertEqual((show["title"], show["year"]), ("Show", 2022))
+        self.assertEqual((show["episode_total"], show["missing_episodes"], show["have_episodes"]), (3, 2, 1))
+        self.assertEqual(show["seasons"], [1])
+        self.assertEqual(show["missing_by_lang"], {"zh-cn": 1, "zh-tw": 2})
+        self.assertEqual(show["existing_by_lang"], {"zh-cn": 2, "en": 1})
+        self.assertEqual(show["missing"], ["zh-cn", "zh-tw"])
+        self.assertEqual(set(show["existing"]), {"zh-cn", "en"})
+        self.assertEqual(show["attempt_state"], "pending")
+        self.assertEqual(sorted(e["path"] for e in show["episodes"]),
+                         sorted([str(self.pe1), str(self.pe2), "/tv/Show (2022)/Season 1/Show.S01E01.mkv"]))
+        # 剧名大小写/首尾空格差异也合并到同一张卡片
+        con = sqlite3.connect(self.cfg.db_path)
+        con.execute(
+            "INSERT INTO media(path, kind, title, original_title, year, season, episode, existing_langs, missing_langs, unlabeled, scan_id, updated_at) "
+            "VALUES ('/tv/Drama/Season 1/Drama.S01E03.mkv', 'episode', ' drama ', NULL, 2022, 1, 3, '', 'zh-cn,zh-tw', 0, 111, ?)",
+            (ts,),
+        )
+        con.commit()
+        con.close()
+        code, _, data = get_json(base + "?status=all&kind=episode&q=drama")
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["items"][0]["card_id"], "series:drama")
+        self.assertEqual(data["items"][0]["episode_total"], 5)
+
+        # --- 已有字幕筛选：整部剧全部集齐全的 Done 才算；部分缺失的 Drama/Show 不算 ---
+        code, _, data = get_json(base + "?status=have")
+        self.assertEqual({it["card_id"] for it in data["items"]},
+                         {"series:done", "/movies/Complete (2024).mkv"})
+        self.assertEqual(data["total"], 2)
+        done_card = next(it for it in data["items"] if it.get("is_series"))
+        self.assertEqual(len(done_card["episodes"]), 2)
+        code, _, data = get_json(base + "?status=have&kind=movie")
+        self.assertEqual([it["title"] for it in data["items"]], ["Complete"])
+
+        # --- 语言筛选：只要有一集缺该语言，整张剧集卡片命中并包含全部集数/统计 ---
+        code, _, data = get_json(base + "?status=all&kind=episode&lang=zh-cn")
+        self.assertEqual({it["card_id"] for it in data["items"]},
+                         {"series:drama", "series:show"})
+        drama_lang = next(it for it in data["items"] if it["card_id"] == "series:drama")
+        self.assertEqual(len(drama_lang["episodes"]), 5)  # 包含齐全的集数
+
+        # --- 剧集尝试状态聚合：pending → no_result → failed ---
+        def series_state():
+            _, _, d = get_json(base + "?status=all&kind=episode&q=Drama&limit=10")
+            return d["items"][0]["attempt_state"]
+
+        s1e1 = "/tv/Drama/Season 1/Drama.S01E01.mkv"
+        s1e2 = "/tv/Drama/Season 1/Drama.S01E02.mkv"
+        s1e3 = "/tv/Drama/Season 1/Drama.S01E03.mkv"
+        st = State(self.cfg.db_path).init()
+        self.assertEqual(series_state(), "pending")
+        st.record_no_result(s1e2, "zh-cn", ts + 1, provider="xunlei")
+        st.record_no_result(s1e2, "zh-tw", ts + 2, provider="xunlei")
+        st.record_no_result(s1e3, "zh-cn", ts + 2.2, provider="xunlei")
+        st.record_no_result(s1e3, "zh-tw", ts + 2.4, provider="xunlei")
+        st.record_no_result(s1e1, "zh-tw", ts + 3, provider="xunlei")
+        self.assertEqual(series_state(), "no_result")
+        st.record_failed(s1e2, "zh-tw", ts + 4, provider="assrt", error="boom")
+        self.assertEqual(series_state(), "failed")
+        # 单集状态仍分别保存在卡片 episodes 里（失败优先于无结果/待搜）
+        _, _, d = get_json(base + "?status=all&kind=episode&q=Drama&limit=10")
+        eps = {e["path"]: e for e in d["items"][0]["episodes"]}
+        self.assertEqual(eps[s1e2]["attempt_state"], "failed")
+        self.assertEqual(eps["/tv/Drama/Season 2/Drama.S02E01.mkv"]["attempt_state"], "ok")
+        self.assertEqual(d["items"][0]["last_attempt_at"], ts + 4)
+        st.close()
+
+        # 分页按卡片数切分：order = Drama, Show, Done
+        code, _, data = get_json(base + "?status=all&kind=episode&limit=2&offset=2")
+        self.assertEqual(data["total"], 3)
+        self.assertEqual([it["card_id"] for it in data["items"]], ["series:done"])
+        code, _, data = get_json(base + "?status=all&kind=episode&limit=2&offset=1")
+        self.assertEqual(len(data["items"]), 2)
+        self.assertEqual([it["card_id"] for it in data["items"]], ["series:show", "series:done"])
 
     def test_item_detail(self):
         code, _, data = get_json(self.srv.url + "/api/item?path=" + urllib.request.quote(str(self.pa)))
@@ -553,9 +721,11 @@ class TestManualOps(WebCase):
         self.assertFalse(j["ok"])
         self.assertIn("失效", j["message"])
 
-        # 媒体快照已更新：已有 zh-cn，仍缺 zh-tw
+        # 媒体快照已更新：已有 zh-cn，仍缺 zh-tw（剧集卡片聚合全部集数）
         code, _, data = get_json(srv.url + "/api/library?status=all&q=" + urllib.request.quote("Show"))
-        row = next(it for it in data["items"] if it["path"] == str(ep))
+        card = next(it for it in data["items"] if it["is_series"] and it["title"] == "Show")
+        self.assertEqual((card["missing_episodes"], card["episode_total"]), (1, 1))
+        row = next(e for e in card["episodes"] if e["path"] == str(ep))
         self.assertEqual(row["existing"], ["zh-cn"])
         self.assertEqual(row["missing"], ["zh-tw"])
 
