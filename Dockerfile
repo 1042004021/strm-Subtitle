@@ -9,8 +9,10 @@ ENV PYTHONUNBUFFERED=1 \
 # ca-certificates: HTTPS 证书
 # tzdata: 时区支持
 # p7zip-full / libarchive-tools(bsdtar): 解压伪射手的 RAR / 7z / ZIP 字幕包
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata p7zip-full libarchive-tools \
+# 使用中科大镜像（部分网络访问 deb.debian.org 很慢），并强制 IPv4
+RUN sed -i 's|http://deb.debian.org|http://mirrors.ustc.edu.cn|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::ForceIPv4=true update \
+    && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends ca-certificates tzdata p7zip-full libarchive-tools \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 app \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin app \
