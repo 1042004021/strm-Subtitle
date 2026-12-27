@@ -18,9 +18,11 @@ CHECK_QUERY = "Inception.2010.1080p.BluRay.x264.mkv"
 def fake_xunlei_handler(base: dict):
     def handler(req):
         if req["path"] == "/oracle/subtitle":
+            q = req["params"].get("name", "movie")
+            stem = q.rsplit(".", 1)[0] if "." in q else q
             return 200, {}, {"code": 0, "result": "ok", "data": [{
                 "gcid": "C1", "cid": "C1", "url": base["url"] + "/files/movie.chs.srt",
-                "ext": "srt", "name": "movie.chs.srt", "simple_name": "简体[SRT]测试电影",
+                "ext": "srt", "name": stem + ".chs.srt", "simple_name": "简体[SRT]" + stem,
                 "duration": 0, "languages": ["简体"], "source": 0, "score": 0, "mt": 5,
             }]}
         if req["path"] == "/files/movie.chs.srt":

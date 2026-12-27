@@ -27,6 +27,7 @@ from ..naming import (
     existing_tokens_satisfy,
     is_meaningful_name,
     normalize_existing_language,
+    normalize_title,
 )
 from .base import SubtitleProvider
 
@@ -35,6 +36,43 @@ MAX_SUBTITLE_BYTES = 20 * 1024 * 1024
 _CACHE_MAX = 512
 _FORMAT_BONUS = {"srt": 3.0, "vtt": 2.0, "ass": 1.5, "ssa": 1.0, "sub": 0.5}
 _UNKNOWN_LANG_MARKERS = ("未知", "其他", "其它", "unknown", "other")
+_TITLE_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+", re.IGNORECASE)
+
+
+def _simple_title(simple_name: str) -> str:
+    """simple_name 形如 '简体[SRT]盗梦空间(2010)'，去掉开头语言/格式标签。"""
+    s = str(simple_name or "")
+    if "[" in s and "]" in s:
+        s = s.split("]", 1)[1]
+    return s
+
+
+def _title_match(item: MediaItem, texts: tuple[str, ...]) -> bool:
+    """校验候选是否真的对应目标影片/剧集。
+
+    迅雷按片名搜索不到时可能返回同集数的其它剧集（例如任意剧的 S01E10），
+    所以用标题 token 覆盖率做一次校验（标题的 60% 词元需出现在候选的
+    simple_name / name 中；中西文混合标题也能处理）。
+    """
+    targets = [t for t in (item.title, item.original_title) if t and t.strip()]
+    if not targets:
+        return True
+    cand_text = " ".join(x for x in texts if x)
+    if not cand_text:
+        return False
+    cand_norm = normalize_title(cand_text)
+    cand_tokens = set(tok.lower() for tok in _TITLE_TOKEN_RE.findall(cand_text))
+    for target in targets:
+        t_norm = normalize_title(target)
+        if t_norm and t_norm in cand_norm:
+            return True
+        toks = [tok.lower() for tok in _TITLE_TOKEN_RE.findall(target)]
+        if not toks:
+            continue
+        hit = sum(1 for tok in toks if tok in cand_tokens)
+        if hit / len(toks) >= 0.6:
+            return True
+    return False
 
 
 def _tag_tokens(tag: str) -> set[str]:
@@ -236,6 +274,10 @@ class XunleiProvider(SubtitleProvider):
             if not tokens:
                 continue  # 语言未知，无法确认是目标语言，不冒险下载
             if not existing_tokens_satisfy(language, tokens):
+                continue
+
+            # 标题校验：防止宽泛查询 / 无结果时迅雷返回同集数的其它剧集或无关影片
+            if not _title_match(item, (_simple_title(simple), name)):
                 continue
 
             # 电影：simple_name 中明确标注了年份且与目标不一致时剔除

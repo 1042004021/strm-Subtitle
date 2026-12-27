@@ -217,6 +217,7 @@ docker run -d --name emby-subtitle --restart unless-stopped \
 - 候选过滤：
   - 仅接受 `srt / ass / ssa / vtt / sub`；跳过 `smi`、未知语言或非目标语言；
   - 解析 `languages`（如 `简体&英语`、`繁体`）与 `simple_name` 前缀；
+  - 标题校验：候选的 `simple_name`（去掉语言标签）与 `name` 需与目标片名/剧名有足够词元重合（≥60%），防止迅雷无结果时返回其它剧集的同集数字幕或无关影片；
   - 电影：`simple_name` 明确标注年份且与目标相差超过 1 年则剔除；
   - 剧集：必须能从候选名称确认季/集一致（`S01E02`、`第2集`、`EP02` 等），避免宽泛查询串集；
   - 时长：Emby 提供 `RunTimeTicks` 时，过滤超出 `SUBTITLE_DURATION_TOLERANCE` 的候选（几乎能过滤掉花絮、预告和错配版本）。

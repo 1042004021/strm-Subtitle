@@ -97,6 +97,23 @@ class TestQueries(unittest.TestCase):
         self.assertEqual(XUNLEI_API_URL, "https://api-shoulei-ssl.xunlei.com/oracle/subtitle")
         self.assertEqual(Config.from_env({}).xunlei_api_url, XUNLEI_API_URL)
 
+    def test_title_match(self):
+        from app.providers.xunlei import _title_match
+        movie = MediaItem(path="/x/Inception (2010).strm", kind="movie", title="盗梦空间", original_title="Inception", year=2010)
+        self.assertTrue(_title_match(movie, ("盗梦空间(2010)", "盗梦空间.srt")))
+        self.assertTrue(_title_match(movie, ("Inception (2010) 1080p", "Inception.chs.srt")))
+        self.assertFalse(_title_match(movie, ("夜间探员S01E10", "The.Night.Agent.S01E10.chs.srt")))
+        office = MediaItem(path="/x/x.strm", kind="episode", title="The Office US", season=2, episode=1)
+        self.assertTrue(_title_match(office, ("办公室S02E01", "The.Office.S02E01.720p.x264.chs.srt")))
+        self.assertFalse(_title_match(office, ("夜间探员S02E01", "The.Night.Agent.S02E01.chs.srt")))
+        kitti = MediaItem(path="/x/x.strm", kind="episode", title="Kitti Katz", season=1, episode=10)
+        self.assertFalse(_title_match(kitti, ("夜间探员S01E10", "The.Night.Agent.S01E10.Fathers.1080p.WEB-DL.srt")))
+        self.assertTrue(_title_match(kitti, ("喵喵女战士S01E10", "Kitti.Katz.S01E10.Monorail.Madness.1080p.NF.WEB-DL.srt")))
+        zh = MediaItem(path="/x/x.strm", kind="episode", title="庆余年", original_title="Joy of Life", season=1, episode=1)
+        self.assertTrue(_title_match(zh, ("庆余年(2019)S01E01", "Qing.Yu.Nian.2019.E01.WEB-DL.srt")))
+        self.assertTrue(_title_match(zh, ("Joy of Life S01E01", "Joy.of.Life.S01E01.srt")))
+        self.assertFalse(_title_match(zh, ("三体S01E01", "Three.Body.S01E01.srt")))
+
     def test_queries_limited(self):
         p = _provider(max_queries=1)
         self.assertEqual(p._queries(MOVIE), ["盗梦空间 (2010).strm"])
@@ -105,15 +122,16 @@ class TestQueries(unittest.TestCase):
 class TestBuildCandidates(unittest.TestCase):
     def setUp(self):
         self.rows = [
-            xunlei_row(name="盗梦空间.srt", simple_name="简体[SRT]盗梦空间", url="http://x/1", languages=["简体"], duration=8462776, cid="C1"),
+            xunlei_row(name="Inception.盗梦空间.srt", simple_name="简体[SRT]盗梦空间", url="http://x/1", languages=["简体"], duration=8462776, cid="C1"),
             xunlei_row(name="Inception.cht.srt", simple_name="繁體[SRT]盗梦空间(2010)", url="http://x/2", languages=["繁体"], duration=8460000, cid="C2"),
             xunlei_row(name="Inception.简英.ass", simple_name="简英[ASS]盗梦空间(2010)", url="http://x/3", ext="ass", languages=["简体&英语"], duration=8450000, cid="C3"),
             xunlei_row(name="Inception.2015.srt", simple_name="简体[SRT]盗梦空间(2015)", url="http://x/4", languages=["简体"], duration=8462776, cid="C4"),
-            xunlei_row(name="trailer.srt", simple_name="简体[SRT]盗梦空间(2010)", url="http://x/5", languages=["简体"], duration=2800836, cid="C5"),
+            xunlei_row(name="Inception.trailer.srt", simple_name="简体[SRT]盗梦空间(2010)", url="http://x/5", languages=["简体"], duration=2800836, cid="C5"),
             xunlei_row(name="unknown.srt", simple_name="unknown.srt", url="http://x/6", languages=["未知语言"], duration=8462776, cid="C6"),
             xunlei_row(name="other.smi", simple_name="简体[SMI]盗梦空间", url="http://x/7", ext="smi", languages=["简体"], duration=8462776, cid="C7"),
             xunlei_row(name="dup.srt", simple_name="简体[SRT]盗梦空间", url="http://x/1", languages=["简体"], duration=8462776, cid="C8"),
-            xunlei_row(name="eng.srt", simple_name="英语[SRT]Inception", url="http://x/9", languages=["英语"], duration=8462776, cid="C9"),
+            xunlei_row(name="Inception.eng.srt", simple_name="英语[SRT]Inception", url="http://x/9", languages=["英语"], duration=8462776, cid="C9"),
+            xunlei_row(name="The.Night.Agent.S01E10.chs.srt", simple_name="简体[SRT]夜间探员S01E10", url="http://x/10", languages=["简体"], duration=8462776, cid="C10"),
         ]
         self.provider = _provider()
 
@@ -123,7 +141,7 @@ class TestBuildCandidates(unittest.TestCase):
         self.assertEqual(cands[0].format, "srt")
         self.assertEqual(cands[1].format, "ass")
         self.assertEqual(cands[0].meta["url"], "http://x/1")
-        self.assertEqual(cands[0].release, "盗梦空间.srt")
+        self.assertEqual(cands[0].release, "Inception.盗梦空间.srt")
         self.assertEqual(cands[0].language, "zh-cn")
         self.assertGreater(cands[0].score, cands[1].score)
 
@@ -143,18 +161,19 @@ class TestBuildCandidates(unittest.TestCase):
         self.assertEqual([c.candidate_id for c in p2._build_candidates(rows, MOVIE, "zh-cn")], ["C5"])
 
     def test_duration_unknown_allows(self):
-        rows = [xunlei_row(url="http://x/nodur", duration=0, cid="N1")]
+        rows = [xunlei_row(name="Inception.chs.srt", simple_name="简体[SRT]盗梦空间(2010)", url="http://x/nodur", duration=0, cid="N1")]
         self.assertEqual([c.candidate_id for c in self.provider._build_candidates(rows, MOVIE, "zh-cn")], ["N1"])
 
     def test_episode_filter(self):
         rows = [
-            xunlei_row(name="bb.s01e02.chs.srt", simple_name="简体[SRT]绝命毒师S01E02", url="http://x/bb1", languages=["简体"], duration=2787089, cid="E1"),
-            xunlei_row(name="bb.s01e03.chs.srt", simple_name="简体[SRT]绝命毒师S01E03", url="http://x/bb2", languages=["简体"], duration=2787089, cid="E2"),
-            xunlei_row(name="short.srt", simple_name="简体[SRT]绝命毒师S01E02", url="http://x/bb3", languages=["简体"], duration=228540, cid="E3"),
-            xunlei_row(name="bb.s01e02.cht.srt", simple_name="繁体[SRT]绝命毒师S01E02", url="http://x/bb4", languages=["繁体"], duration=2787089, cid="E4"),
-            xunlei_row(name="bb.s01e02.jianying.ass", simple_name="简英[ASS]绝命毒师S01E02", url="http://x/bb5", ext="ass", languages=["简体&英语"], duration=2786000, cid="E5"),
-            xunlei_row(name="bb.1080p.srt", simple_name="简体[SRT]绝命毒师", url="http://x/bb6", languages=["简体"], duration=2787089, cid="E6"),
-            xunlei_row(name="bb.s02e02.chs.srt", simple_name="简体[SRT]绝命毒师S02E02", url="http://x/bb7", languages=["简体"], duration=2787089, cid="E7"),
+            xunlei_row(name="breaking.bad.s01e02.chs.srt", simple_name="简体[SRT]绝命毒师S01E02", url="http://x/bb1", languages=["简体"], duration=2787089, cid="E1"),
+            xunlei_row(name="breaking.bad.s01e03.chs.srt", simple_name="简体[SRT]绝命毒师S01E03", url="http://x/bb2", languages=["简体"], duration=2787089, cid="E2"),
+            xunlei_row(name="breaking.bad.s01e02.short.srt", simple_name="简体[SRT]绝命毒师S01E02", url="http://x/bb3", languages=["简体"], duration=228540, cid="E3"),
+            xunlei_row(name="breaking.bad.s01e02.cht.srt", simple_name="繁体[SRT]绝命毒师S01E02", url="http://x/bb4", languages=["繁体"], duration=2787089, cid="E4"),
+            xunlei_row(name="breaking.bad.s01e02.jianying.ass", simple_name="简英[ASS]绝命毒师S01E02", url="http://x/bb5", ext="ass", languages=["简体&英语"], duration=2786000, cid="E5"),
+            xunlei_row(name="breaking.bad.1080p.srt", simple_name="简体[SRT]绝命毒师", url="http://x/bb6", languages=["简体"], duration=2787089, cid="E6"),
+            xunlei_row(name="breaking.bad.s02e02.chs.srt", simple_name="简体[SRT]绝命毒师S02E02", url="http://x/bb7", languages=["简体"], duration=2787089, cid="E7"),
+            xunlei_row(name="the.night.agent.s01e02.chs.srt", simple_name="简体[SRT]夜间探员S01E02", url="http://x/bb8", languages=["简体"], duration=2787089, cid="E8"),
         ]
         zh = self.provider._build_candidates(rows, EP, "zh-cn")
         self.assertEqual([c.candidate_id for c in zh], ["E1", "E5"])
@@ -171,8 +190,8 @@ class TestHttpSearchAndDownload(unittest.TestCase):
                 return 200, {}, {
                     "code": 0, "result": "ok",
                     "data": [
-                        xunlei_row(name="a.cht.srt", simple_name="繁体[SRT]盗梦空间(2010)", url="http://x/cht", languages=["繁体"], duration=8460000, cid="Z2"),
-                        xunlei_row(name="a.chs.srt", simple_name="简体[SRT]盗梦空间(2010)", url="http://x/chs", languages=["简体"], duration=8462776, cid="Z1"),
+                        xunlei_row(name="Inception.cht.srt", simple_name="繁体[SRT]盗梦空间(2010)", url="http://x/cht", languages=["繁体"], duration=8460000, cid="Z2"),
+                        xunlei_row(name="Inception.chs.srt", simple_name="简体[SRT]盗梦空间(2010)", url="http://x/chs", languages=["简体"], duration=8462776, cid="Z1"),
                     ],
                 }
             return 200, {}, {"code": 0, "data": []}
@@ -220,7 +239,7 @@ class TestHttpSearchAndDownload(unittest.TestCase):
             if req["path"] == "/files/ok.srt":
                 return 200, {}, srt
             if req["path"] == "/oracle/subtitle":
-                return 200, {}, {"code": 0, "data": [xunlei_row(url=srv_url + "/files/ok.srt", cid="D1")]}
+                return 200, {}, {"code": 0, "data": [xunlei_row(name="Inception.chs.srt", simple_name="简体[SRT]盗梦空间(2010)", url=srv_url + "/files/ok.srt", cid="D1")]}
             return 404, {}, "not found"
 
         with FakeHttpServer(handler) as srv:
@@ -231,7 +250,7 @@ class TestHttpSearchAndDownload(unittest.TestCase):
             dl = p.download(cands[0])
             self.assertEqual(dl.content, srt)
             self.assertEqual(dl.ext, "srt")
-            self.assertEqual(dl.file_name, "Movie.chs.srt")
+            self.assertEqual(dl.file_name, "Inception.chs.srt")
 
             bad = SubtitleCandidate(provider="xunlei", candidate_id="x", language="zh-cn", meta={"url": srv.url + "/files/missing.srt"})
             with self.assertRaises(DownloadError):

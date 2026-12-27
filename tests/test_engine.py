@@ -158,7 +158,7 @@ class TestFullSync(EngineCase):
         # ---- 假 Emby ----
         emby_state: dict = {}
         movies = [
-            movie_raw("m1", "Inception", "/emby-media/movies/Inception (2010)/Inception (2010).strm", 2010, 8462.776),
+            movie_raw("m1", "盗梦空间", "/emby-media/movies/Inception (2010)/Inception (2010).strm", 2010, 8462.776, original="Inception"),
             movie_raw("m2", "流浪地球", "/emby-media/movies/流浪地球 (2019)/流浪地球 (2019).mkv", 2019, 7200, original="The Wandering Earth"),
             movie_raw("m3", "The Matrix", "/emby-media/movies/The Matrix (1999)/The Matrix (1999).strm", 1999, 8160, streams=[
                 {"Type": "Subtitle", "Language": "zho", "DisplayLanguage": "Chinese (Simplified)", "IsExternal": True},
@@ -185,8 +185,8 @@ class TestFullSync(EngineCase):
                 ]
             if "breaking bad" in low:
                 return [
-                    xunlei_row(name="bb.s01e02.chs.srt", simple_name="简体[SRT]绝命毒师S01E02", url=xl_base["url"] + "/xl/bb-e2.srt", languages=["简体"], duration=2787089, cid="B1"),
-                    xunlei_row(name="bb.s01e03.chs.srt", simple_name="简体[SRT]绝命毒师S01E03", url=xl_base["url"] + "/xl/bb-e3.srt", languages=["简体"], duration=2787089, cid="B2"),
+                    xunlei_row(name="breaking.bad.s01e02.chs.srt", simple_name="简体[SRT]绝命毒师S01E02", url=xl_base["url"] + "/xl/bb-e2.srt", languages=["简体"], duration=2787089, cid="B1"),
+                    xunlei_row(name="breaking.bad.s01e03.chs.srt", simple_name="简体[SRT]绝命毒师S01E03", url=xl_base["url"] + "/xl/bb-e3.srt", languages=["简体"], duration=2787089, cid="B2"),
                 ]
             if "arrival" in low:
                 return [
@@ -645,7 +645,7 @@ class TestEngineModes(EngineCase):
         for i in range(1, 4):
             rel = f"movies/M{i} (200{i})/M{i} (200{i}).mkv"
             write_file(self.media / rel)
-            movies.append(movie_raw(f"m{i}", f"M{i}", "/emby-media/" + rel, 2000 + i, 3600))
+            movies.append(movie_raw(f"m{i}", "M", "/emby-media/" + rel, 2000 + i, 3600))
         emby_state: dict = {}
         emby_srv = self.add_server(make_emby_server(emby_state, movies, [], []))
         base: dict = {}
@@ -653,7 +653,7 @@ class TestEngineModes(EngineCase):
         def xl_handler(req):
             if req["path"] == "/oracle/subtitle":
                 return 200, {}, {"code": 0, "data": [
-                    xunlei_row(name="m.chs.srt", simple_name="简体[SRT]测试", url=base["url"] + "/xl/m.srt", languages=["简体"], duration=3600000, cid="BATCH"),
+                    xunlei_row(name="M.chs.srt", simple_name="简体[SRT]M", url=base["url"] + "/xl/m.srt", languages=["简体"], duration=3600000, cid="BATCH"),
                 ]}
             if req["path"] == "/xl/m.srt":
                 return 200, {}, make_srt(["批量刷新"])
