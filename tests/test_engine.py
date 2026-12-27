@@ -640,6 +640,47 @@ class TestEngineModes(EngineCase):
         self.assertEqual([r["params"]["name"] for r in xl.requests_for("/oracle/subtitle")], ["Exists (2020).mkv"])
         st.close()
 
+    def test_primary_provider_tries_all_languages_before_fallback(self):
+        media_file = self.media / "movies/Both (2020)/Both (2020).mkv"
+        write_file(media_file)
+        xl_base: dict = {}
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": [
+                    xunlei_row(name="Both.cht.srt", simple_name="繁體[SRT]两者(2020)", url=xl_base["url"] + "/xl/both.cht.srt", languages=["繁体"], duration=0, cid="TW1"),
+                ]}
+            if req["path"] == "/xl/both.cht.srt":
+                return 200, {}, make_srt(["繁體字幕"])
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        xl_base["url"] = xl.url
+        # 伪射手一旦被调用就返回 500，用于断言主源能覆盖所有缺失语言时不会提前消耗备用源
+        ar = self.add_server(lambda req: (500, {}, {"status": 500, "errmsg": "should not be called"}))
+        cfg = self.make_cfg(
+            SUBTITLE_LANGS="zh-cn,zh-tw", MAX_SUBS_PER_ITEM="1",
+            ASSRT_API_BASE=f"{ar.url}/v1",
+        )
+        http = http_client()
+        providers = [
+            XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance),
+            AssrtProvider("tok-test", http, LOG, api_base=ar.url + "/v1", requests_per_minute=0),
+        ]
+        st = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, providers, None, st).run()
+        self.assertEqual(stats.downloaded, 1)
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(stats.no_result, 0)
+        self.assertEqual(stats.deferred, 0)
+        self.assertEqual(ar.requests, [])
+        self.assertTrue((self.media / "movies/Both (2020)/Both (2020).zh-TW.srt").is_file())
+        self.assertFalse((self.media / "movies/Both (2020)/Both (2020).zh-CN.srt").exists())
+        # 已达 MAX_SUBS_PER_ITEM：未处理的 zh-cn 不写 no_result 状态
+        rows = st._db().execute("SELECT status, language FROM attempts WHERE media_path=?", (str(media_file),)).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("downloaded", "zh-tw")])
+        st.close()
+
     def test_refresh_batch(self):
         movies = []
         for i in range(1, 4):

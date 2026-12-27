@@ -249,24 +249,7 @@ class SyncEngine:
             self._dry_run_item(item, missing, stats)
             return
 
-        done = 0
-        for lang in missing:
-            if done >= cfg.max_subs_per_item or self._all_disabled():
-                break
-            now = self._now()
-            if self.state is not None and not self.state.should_attempt(
-                item.path,
-                lang,
-                now,
-                no_result_age_s=cfg.retry_no_result_hours * 3600.0,
-                failed_age_s=cfg.retry_failed_minutes * 60.0,
-            ):
-                stats.retry_later += 1
-                self.logger.debug("处于重试等待期，跳过 [%s] %s", lang, item.path)
-                continue
-            outcome = self._attempt_language(item, lang, stats, now)
-            if outcome == "downloaded":
-                done += 1
+        self._process_missing(item, missing, stats)
 
     def _all_disabled(self) -> bool:
         return bool(self.providers) and all(p.name in self._disabled for p in self.providers)
@@ -320,107 +303,150 @@ class SyncEngine:
                 stats.no_result += 1
                 self.logger.info("[DRY-RUN] 缺失但未找到字幕 [%s] %s", lang, item.label)
 
-    def _attempt_language(self, item: MediaItem, lang: str, stats: RunStats, now: float) -> str:
-        saw_clean_no_result = False
-        had_error = False
-        skipped = False
-        last_error: Optional[Exception] = None
-        last_provider = ""
+    def _any_provider_disabled(self) -> bool:
+        return any(p.name in self._disabled for p in self.providers)
+
+    def _process_missing(self, item: MediaItem, missing: list[str], stats: RunStats) -> None:
+        """按“字幕源优先”顺序补字幕：先用主源（如迅雷）尝试所有缺失语言，再用备用源兜底。
+
+        这样当主源就能补到繁体/简体时，不会因为第一种语言缺失而提前消耗备用源（伪射手）的限速配额。
+        """
+        cfg = self.config
+        now = self._now()
+        pending: list[str] = []
+        for lang in missing:
+            if self.state is not None and not self.state.should_attempt(
+                item.path, lang, now,
+                no_result_age_s=cfg.retry_no_result_hours * 3600.0,
+                failed_age_s=cfg.retry_failed_minutes * 60.0,
+            ):
+                stats.retry_later += 1
+                self.logger.debug("处于重试等待期，跳过 [%s] %s", lang, item.path)
+                continue
+            pending.append(lang)
+        if not pending:
+            return
+
+        remaining = list(pending)
+        clean_no_result: dict[str, set[str]] = {lang: set() for lang in remaining}
+        errored: dict[str, set[str]] = {lang: set() for lang in remaining}
+        last_error: dict[str, str] = {}
+        disabled_hit: set[str] = set()
+        downloaded_here = 0
 
         for provider in self.providers:
+            if not remaining or downloaded_here >= cfg.max_subs_per_item:
+                break
             if provider.name in self._disabled:
-                # 有字幕源本轮被停用（配额/认证）时，即使其他源无结果也不能记 no_result，
-                # 否则会白白错过半小时~24 小时的补抓机会
-                skipped = True
+                disabled_hit.update(remaining)
                 continue
-            last_provider = provider.name
-            try:
-                candidates = provider.search(item, lang)
-            except QuotaExceededError as e:
-                self._disable_provider(provider.name, e, stats, auth=False)
-                skipped = True
-                continue
-            except ProviderAuthError as e:
-                self._disable_provider(provider.name, e, stats, auth=True)
-                skipped = True
-                continue
-            except SubtitleProviderError as e:
-                had_error = True
-                last_error = e
-                self.logger.warning("字幕源 %s 搜索失败 [%s] %s: %s", provider.name, lang, item.label, e)
-                continue
-
-            if not candidates:
-                saw_clean_no_result = True
-                continue
-
-            for cand in candidates[:MAX_DOWNLOAD_ATTEMPTS_PER_PROVIDER]:
+            for lang in list(remaining):
+                if provider.name in self._disabled or downloaded_here >= cfg.max_subs_per_item:
+                    break
+                if lang not in remaining:
+                    continue
                 try:
-                    downloaded = provider.download(cand)
-                    out_path = self._save_subtitle(item, lang, downloaded, cand)
+                    candidates = provider.search(item, lang)
                 except QuotaExceededError as e:
                     self._disable_provider(provider.name, e, stats, auth=False)
-                    skipped = True
+                    disabled_hit.update(remaining)
                     break
                 except ProviderAuthError as e:
                     self._disable_provider(provider.name, e, stats, auth=True)
-                    skipped = True
+                    disabled_hit.update(remaining)
                     break
-                except DownloadError as e:
-                    had_error = True
-                    last_error = e
-                    self.logger.warning(
-                        "字幕源 %s 下载候选失败 [%s] %s（%s）: %s",
-                        provider.name, lang, item.label, (cand.title or cand.candidate_id)[:80], e,
-                    )
+                except SubtitleProviderError as e:
+                    errored[lang].add(provider.name)
+                    last_error[lang] = str(e) or provider.name
+                    self.logger.warning("字幕源 %s 搜索失败 [%s] %s: %s", provider.name, lang, item.label, e)
                     continue
-                except OSError as e:
-                    had_error = True
-                    last_error = e
-                    self.logger.warning("写入字幕文件失败 [%s] %s: %s", lang, item.label, e)
+                if not candidates:
+                    clean_no_result[lang].add(provider.name)
                     continue
 
-                size = 0
-                try:
-                    size = os.path.getsize(out_path)
-                except OSError:
-                    pass
+                succeeded = False
+                for cand in candidates[:MAX_DOWNLOAD_ATTEMPTS_PER_PROVIDER]:
+                    try:
+                        downloaded = provider.download(cand)
+                        out_path = self._save_subtitle(item, lang, downloaded, cand)
+                    except QuotaExceededError as e:
+                        self._disable_provider(provider.name, e, stats, auth=False)
+                        disabled_hit.update(remaining)
+                        break
+                    except ProviderAuthError as e:
+                        self._disable_provider(provider.name, e, stats, auth=True)
+                        disabled_hit.update(remaining)
+                        break
+                    except DownloadError as e:
+                        errored[lang].add(provider.name)
+                        last_error[lang] = str(e) or provider.name
+                        self.logger.warning(
+                            "字幕源 %s 下载候选失败 [%s] %s（%s）: %s",
+                            provider.name, lang, item.label, (cand.title or cand.candidate_id)[:80], e,
+                        )
+                        continue
+                    except OSError as e:
+                        errored[lang].add(provider.name)
+                        last_error[lang] = str(e) or provider.name
+                        self.logger.warning("写入字幕文件失败 [%s] %s: %s", lang, item.label, e)
+                        continue
+
+                    size = 0
+                    try:
+                        size = os.path.getsize(out_path)
+                    except OSError:
+                        pass
+                    if self.state is not None:
+                        self.state.record_downloaded(
+                            item.path, lang, now,
+                            subtitle_path=out_path,
+                            provider=provider.name,
+                            source_id=cand.candidate_id,
+                            release=cand.release or cand.title,
+                            size=size,
+                        )
+                    stats.downloaded += 1
+                    downloaded_here += 1
+                    self.logger.info(
+                        "已下载字幕 [%s] %s <- %s | %s | %.1f KB -> %s",
+                        lang, item.label, provider.name, (cand.title or cand.release or cand.candidate_id)[:80],
+                        size / 1024.0, out_path,
+                    )
+                    self._pending_refresh += 1
+                    self._refresh_emby_batch()
+                    remaining.remove(lang)
+                    succeeded = True
+                    break
+                if provider.name in self._disabled:
+                    disabled_hit.update(remaining)
+                    break
+                if succeeded:
+                    continue
+                # 该源对该语言的候选全部下载失败：继续用该源处理下一个缺失语言，最后再由备用源兜底
+
+        if downloaded_here >= cfg.max_subs_per_item:
+            return  # 已达本媒体上限，未处理的语言不记录状态，留待下轮自然评估
+        any_disabled = self._any_provider_disabled()
+        for lang in remaining:
+            if disabled_hit or any_disabled:
+                stats.deferred += 1
+                self.logger.debug("字幕源暂不可用或受限，稍后重试 [%s] %s", lang, item.label)
+                continue
+            if errored[lang]:
+                err = last_error.get(lang, "所有候选均下载失败")
+                prov = ",".join(sorted(errored[lang]))
                 if self.state is not None:
-                    self.state.record_downloaded(
-                        item.path, lang, now,
-                        subtitle_path=out_path,
-                        provider=provider.name,
-                        source_id=cand.candidate_id,
-                        release=cand.release or cand.title,
-                        size=size,
-                    )
-                stats.downloaded += 1
-                self.logger.info(
-                    "已下载字幕 [%s] %s <- %s | %s | %.1f KB -> %s",
-                    lang, item.label, provider.name, (cand.title or cand.release or cand.candidate_id)[:80],
-                    size / 1024.0, out_path,
-                )
-                self._pending_refresh += 1
-                self._refresh_emby_batch()
-                return "downloaded"
-            # 该字幕源未成功：若因配额/认证被停用则尝试下一个字幕源；否则也继续尝试下一个字幕源
-
-        if had_error:
-            err = str(last_error) if last_error else "所有候选均下载失败"
-            if self.state is not None:
-                self.state.record_failed(item.path, lang, now, provider=last_provider, error=err)
-            stats.failed += 1
-            self.logger.warning("获取字幕失败 [%s] %s: %s", lang, item.label, err)
-            return "failed"
-        if skipped or not saw_clean_no_result:
-            stats.deferred += 1
-            self.logger.debug("字幕源暂不可用或受限，稍后重试 [%s] %s", lang, item.label)
-            return "deferred"
-        if self.state is not None:
-            self.state.record_no_result(item.path, lang, now, provider=last_provider)
-        stats.no_result += 1
-        self.logger.info("未找到字幕 [%s] %s", lang, item.label)
-        return "no_result"
+                    self.state.record_failed(item.path, lang, now, provider=prov, error=err)
+                stats.failed += 1
+                self.logger.warning("获取字幕失败 [%s] %s: %s", lang, item.label, err)
+            elif clean_no_result[lang]:
+                prov = ",".join(sorted(clean_no_result[lang]))
+                if self.state is not None:
+                    self.state.record_no_result(item.path, lang, now, provider=prov)
+                stats.no_result += 1
+                self.logger.info("未找到字幕 [%s] %s", lang, item.label)
+            else:
+                stats.deferred += 1
 
     # ------------------------------------------------------------------
     def _save_subtitle(self, item: MediaItem, lang: str, downloaded: DownloadedSubtitle, cand: SubtitleCandidate) -> str:
