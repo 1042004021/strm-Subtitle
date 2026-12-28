@@ -13,7 +13,7 @@ from app.config import Config
 from app.emby import EmbyClient
 from app.engine import SyncEngine
 from app.http import HttpClient
-from app.models import EmbyError
+from app.models import EmbyError, MediaItem
 from app.providers.assrt import AssrtProvider
 from app.providers.xunlei import XunleiProvider
 from app.state import State
@@ -459,6 +459,53 @@ class TestEngineModes(EngineCase):
         self.assertEqual(tuple(row), ("downloaded", "assrt", "9001"))
         state.close()
 
+    def test_download_mislabeled_ass_saved_with_ass_ext(self):
+        media_file = self.media / "movies/Dune (2021)/Dune (2021).strm"
+        write_file(media_file, "http://example.invalid/dune.mkv")
+        base: dict = {}
+        ass = ("[Script Info]\nTitle: t\n\n[Events]\n"
+               "Dialogue: 0,0:00:01.00,0:00:02.00,Default,0,0,0,,沙丘字幕\n").encode("utf-8")
+
+        def handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": [
+                    xunlei_row(name="Dune.chs.srt", simple_name="简体[SRT]沙丘(2021)", url=base["url"] + "/xl/dune.srt", languages=["简体"], duration=0, cid="D1"),
+                ]}
+            if req["path"] == "/xl/dune.srt":
+                return 200, {}, ass
+            return 404, {}, "not found"
+
+        xl = self.add_server(handler)
+        base["url"] = xl.url
+        cfg = self.make_cfg(SUBTITLE_PROVIDERS="xunlei")
+        http = http_client()
+        p = XunleiProvider(http, LOG, api_url=xl.url + "/oracle/subtitle", duration_tolerance=cfg.duration_tolerance)
+        state = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, [p], None, state).run()
+        self.assertEqual(stats.downloaded, 1)
+        out = self.media / "movies/Dune (2021)/Dune (2021).zh-CN.ass"
+        self.assertTrue(out.is_file())
+        self.assertIn("沙丘字幕", out.read_text(encoding="utf-8"))
+        self.assertFalse((self.media / "movies/Dune (2021)/Dune (2021).zh-CN.srt").exists())
+        state.close()
+
+    def test_fill_missing_reconciles_emby_metadata_and_adds_alias(self):
+        item = MediaItem(
+            path="/strm/TV/假面骑士 Zi-O 时王 (2018)/Season 01/02.strm",
+            kind="episode", title="假面骑士时王", original_title="仮面ライダージオウ",
+            season=1, episode=2, meta_source="emby",
+        )
+        SyncEngine._fill_missing(item)
+        self.assertIn("假面骑士 Zi-O 时王", item.title_aliases)
+        # Emby 把 hash 误当季/集时用本地解析修正
+        item2 = MediaItem(
+            path="/strm/TV/假面骑士OOO 欧兹 (2010)/Season 01/[KRL][Kamen Rider OOO][13][BDRip][1080P][x265_AC3][Main10][4E257FAE].strm",
+            kind="episode", title="假面骑士欧兹", original_title="仮面ライダーOOO",
+            season=4, episode=257, meta_source="emby",
+        )
+        SyncEngine._fill_missing(item2)
+        self.assertEqual((item2.season, item2.episode), (1, 13))
+
     def test_quota_disables_provider_and_defers(self):
         write_file(self.media / "movies/Q1 (2020)/Q1 (2020).mkv")
         write_file(self.media / "movies/Q2 (2020)/Q2 (2020).mkv")
@@ -478,15 +525,15 @@ class TestEngineModes(EngineCase):
         ]
         state = State(cfg.db_path).init()
         stats = self.make_engine(cfg, providers, None, state).run()
-        self.assertEqual(stats.deferred, 2)
-        self.assertEqual(stats.no_result, 0)
+        self.assertEqual(stats.deferred, 0)
+        self.assertEqual(stats.no_result, 2)
         self.assertEqual(stats.failed, 0)
         self.assertEqual(stats.provider_errors, 1)
         self.assertEqual(stats.downloaded, 0)
-        # 伪射手只被调用一次后即停用；迅雷两次搜索均无结果但不记录失败/无结果
+        # 伪射手配额超限只被调用一次后即停用；迅雷两次无结果仍要记录 no_result（进入 24h 重试等待期）
         self.assertEqual(len(ar.requests_for("/v1/sub/search")), 1)
         self.assertEqual(len(xl.requests_for("/oracle/subtitle")), 2)
-        self.assertEqual(state.totals()["attempts"], 0)
+        self.assertEqual(state.totals()["attempts"], 2)
         state.close()
 
     def test_auth_error_disables_provider_and_defers(self):
@@ -501,11 +548,11 @@ class TestEngineModes(EngineCase):
         ]
         state = State(cfg.db_path).init()
         stats = self.make_engine(cfg, providers, None, state).run()
-        self.assertEqual(stats.deferred, 1)
-        self.assertEqual(stats.no_result, 0)
+        self.assertEqual(stats.deferred, 0)
+        self.assertEqual(stats.no_result, 1)
         self.assertEqual(stats.provider_errors, 1)
         self.assertEqual(len(ar.requests_for("/v1/sub/search")), 1)
-        self.assertEqual(state.totals()["attempts"], 0)
+        self.assertEqual(state.totals()["attempts"], 1)
         state.close()
 
     def test_no_result_retry_window(self):
@@ -1027,12 +1074,17 @@ class TestAutoSkipDomestic(EngineCase):
         self.assertEqual(stats.missing_items, 2)
         con = sqlite3.connect(cfg.db_path)
         attempts = [r[0] for r in con.execute("SELECT media_path FROM attempts")]
+        domestic = dict(con.execute("SELECT path, domestic FROM media"))
         con.close()
         st.close()
         self.assertFalse(any("山河令" in p for p in attempts))
         self.assertFalse(any("流浪地球" in p for p in attempts))
         self.assertTrue(any("生活大爆炸" in p for p in attempts))
         self.assertTrue(any("Arrival" in p for p in attempts))
+        self.assertEqual(domestic[str(cn_show / "Season 01" / "01.strm")], 1)
+        self.assertEqual(domestic[str(cn_movie / "流浪地球 (2019).strm")], 1)
+        self.assertEqual(domestic[str(us_show / "Season 01" / "01.strm")], 0)
+        self.assertEqual(domestic[str(us_movie / "Arrival (2016).strm")], 0)
 
 
 class TestLimeCompat(EngineCase):

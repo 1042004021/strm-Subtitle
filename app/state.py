@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS media (
     missing_langs   TEXT NOT NULL DEFAULT '',   -- 仍缺失的目标语言（逗号分隔）
     unlabeled       INTEGER NOT NULL DEFAULT 0, -- 是否存在无语言标记的字幕
     scan_id         INTEGER NOT NULL DEFAULT 0,
-    updated_at      REAL NOT NULL
+    updated_at      REAL NOT NULL,
+    domestic        INTEGER NOT NULL DEFAULT 0  -- 是否国内影视（NFO 判定，供页面排除自动跳过统计）
 );
 CREATE INDEX IF NOT EXISTS idx_media_missing ON media(missing_langs);
 CREATE INDEX IF NOT EXISTS idx_media_kind ON media(kind);
@@ -94,6 +95,9 @@ class State:
         except sqlite3.Error:
             pass
         conn.executescript(_SCHEMA)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(media)")}
+        if cols and "domestic" not in cols:
+            conn.execute("ALTER TABLE media ADD COLUMN domestic INTEGER NOT NULL DEFAULT 0")
         conn.commit()
         self._conn = conn
         return self
@@ -239,6 +243,7 @@ class State:
     MEDIA_COLUMNS = [
         "path", "kind", "title", "original_title", "year", "season", "episode", "duration_ms",
         "emby_id", "meta_source", "existing_langs", "missing_langs", "unlabeled", "scan_id", "updated_at",
+        "domestic",
     ]
 
     def replace_media_snapshot(self, rows: list[dict], scan_id: int, now: float) -> None:
@@ -250,7 +255,7 @@ class State:
                 r["path"], r["kind"], r["title"], r.get("original_title"), r.get("year"), r.get("season"),
                 r.get("episode"), r.get("duration_ms"), r.get("emby_id"), r.get("meta_source") or "local",
                 r.get("existing_langs") or "", r.get("missing_langs") or "", 1 if r.get("unlabeled") else 0,
-                int(scan_id), float(now),
+                int(scan_id), float(now), 1 if r.get("domestic") else 0,
             )
             for r in rows
         ]
@@ -259,14 +264,15 @@ class State:
             conn.executemany(
                 """
                 INSERT INTO media(path, kind, title, original_title, year, season, episode, duration_ms,
-                                  emby_id, meta_source, existing_langs, missing_langs, unlabeled, scan_id, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  emby_id, meta_source, existing_langs, missing_langs, unlabeled, scan_id, updated_at, domestic)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET
                     kind=excluded.kind, title=excluded.title, original_title=excluded.original_title,
                     year=excluded.year, season=excluded.season, episode=excluded.episode,
                     duration_ms=excluded.duration_ms, emby_id=excluded.emby_id, meta_source=excluded.meta_source,
                     existing_langs=excluded.existing_langs, missing_langs=excluded.missing_langs,
-                    unlabeled=excluded.unlabeled, scan_id=excluded.scan_id, updated_at=excluded.updated_at
+                    unlabeled=excluded.unlabeled, scan_id=excluded.scan_id, updated_at=excluded.updated_at,
+                    domestic=excluded.domestic
                 """,
                 payload,
             )

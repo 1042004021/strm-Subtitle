@@ -359,6 +359,48 @@ class TestLibraryData(WebCase):
         self.assertTrue(resp["ok"])
         self.assertEqual(resp["rule"], str(self.pa))
 
+    def test_skipped_not_counted_in_missing_summary_and_filter(self):
+        base = self.srv.url + "/api/library"
+        code, _, data = get_json(base + "?status=all&kind=episode")
+        show = next(it for it in data["items"] if it["title"] == "Show")
+        card_id = show["card_id"]
+
+        code, _, status = get_json(self.srv.url + "/api/status")
+        self.assertEqual((status["library"]["missing"], status["library"]["skipped"]), (2, 0))
+
+        # 跳过整部剧：缺失字幕统计/按语言统计/仅缺失列表都不再包含该剧
+        code, resp = post_json(self.srv.url + "/api/library/skip", {"card_id": card_id, "skip": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        code, _, status = get_json(self.srv.url + "/api/status")
+        lib = status["library"]
+        self.assertEqual((lib["missing"], lib["have"], lib["skipped"]), (1, 2, 1))
+        self.assertEqual(lib["missing_by_lang"], {"zh-cn": 1, "zh-tw": 1})
+        code, _, data = get_json(base + "?status=missing")
+        self.assertEqual(data["total"], 1)
+        self.assertEqual([it["title"] for it in data["items"]], ["Alpha A"])
+        self.assertEqual(data["summary"]["missing"], 1)
+        self.assertEqual(data["summary"]["skipped"], 1)
+
+        # 恢复搜索后重新计入缺失
+        code, _ = post_json(self.srv.url + "/api/library/skip", {"card_id": card_id, "skip": False})
+        self.assertEqual(code, 200)
+        code, _, status = get_json(self.srv.url + "/api/status")
+        self.assertEqual((status["library"]["missing"], status["library"]["skipped"]), (2, 0))
+
+        # 国内影视自动跳过同样不计入缺失统计（依赖扫描快照的 domestic 标记 + 设置开关）
+        con = sqlite3.connect(self.cfg.db_path)
+        con.execute("UPDATE media SET domestic=1 WHERE path=?", (str(self.pa),))
+        con.commit()
+        con.close()
+        code, resp = post_json(self.srv.url + "/api/settings", {"auto_skip_domestic": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        code, _, status = get_json(self.srv.url + "/api/status")
+        self.assertEqual((status["library"]["missing"], status["library"]["skipped"]), (1, 1))
+        code, _, data = get_json(base + "?status=missing")
+        self.assertEqual([it["title"] for it in data["items"]], ["Show"])
+
     def test_poster_endpoint(self):
         # 电影同目录 poster.jpg
         code, hdrs, body = http_get(self.srv.url + "/api/poster?path=" + urllib.request.quote(str(self.pa)))

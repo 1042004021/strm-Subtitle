@@ -32,13 +32,15 @@ from .naming import (
     is_chinese_target,
     is_whitelisted_media,
     missing_target_languages,
+    normalize_title,
     parse_media_filename,
+    prefer_local_episode,
     subtitle_output_path,
 )
 from .nfo import is_domestic_media
 from .providers.base import SubtitleProvider
 from .state import State
-from .subtitles import prepare_subtitle, resolve_ext
+from .subtitles import prepare_subtitle_ex, resolve_ext
 
 MAX_DOWNLOAD_ATTEMPTS_PER_PROVIDER = 3
 PROGRESS_LOG_EVERY = 100
@@ -245,12 +247,30 @@ class SyncEngine:
         if not item.title:
             item.title = parsed.title
         if item.kind == "episode":
-            if item.season is None:
-                item.season = parsed.season
-            if item.episode is None:
-                item.episode = parsed.episode
+            if parsed.kind == "episode":
+                if item.season is None or item.episode is None or prefer_local_episode(
+                    item.path, item.season, item.episode, parsed
+                ):
+                    if parsed.season is not None and parsed.episode is not None:
+                        item.season, item.episode = parsed.season, parsed.episode
+                    else:
+                        if item.season is None:
+                            item.season = parsed.season
+                        if item.episode is None:
+                            item.episode = parsed.episode
         if item.year is None:
             item.year = parsed.year
+        # 记录本地路径解析出的片名别名，供搜索/标题校验使用（Emby 元数据可能翻译名不同或错配）
+        alias = (parsed.title or "").strip()
+        if alias:
+            existing = {
+                normalize_title(x)
+                for x in (item.title, item.original_title, *item.title_aliases)
+                if x
+            }
+            norm = normalize_title(alias)
+            if norm and norm not in existing:
+                item.title_aliases.append(alias)
 
     # ------------------------------------------------------------------
     # 单条目处理
@@ -308,6 +328,7 @@ class SyncEngine:
                 "existing_langs": ",".join(sorted(existing)),
                 "missing_langs": ",".join(missing),
                 "unlabeled": unlabeled,
+                "domestic": is_domestic_media(item.path, item.kind, self._domestic_cache),
             })
             if stale_keys:
                 # 校对：旧版本/其它工具已写入字幕但旧记录仍是 no_result/failed 的，更新为 downloaded
@@ -452,9 +473,6 @@ class SyncEngine:
                 stats.no_result += 1
                 self.logger.info("[DRY-RUN] 缺失但未找到字幕 [%s] %s", lang, item.label)
 
-    def _any_provider_disabled(self) -> bool:
-        return any(p.name in self._disabled for p in self.providers)
-
     def _process_missing(self, item: MediaItem, missing: list[str], stats: RunStats, *, ignore_retry: bool = False) -> None:
         """按“字幕源优先”顺序补字幕：先用主源（如迅雷）尝试所有缺失语言，再用备用源兜底。
 
@@ -481,14 +499,12 @@ class SyncEngine:
         clean_no_result: dict[str, set[str]] = {lang: set() for lang in remaining}
         errored: dict[str, set[str]] = {lang: set() for lang in remaining}
         last_error: dict[str, str] = {}
-        disabled_hit: set[str] = set()
         downloaded_here = 0
 
         for provider in self.providers:
             if not remaining or downloaded_here >= cfg.max_subs_per_item:
                 break
             if provider.name in self._disabled:
-                disabled_hit.update(remaining)
                 continue
             for lang in list(remaining):
                 if provider.name in self._disabled or downloaded_here >= cfg.max_subs_per_item:
@@ -499,15 +515,12 @@ class SyncEngine:
                     candidates = provider.search(item, lang)
                 except ProviderFrozenError as e:
                     self._disable_provider(provider.name, e, stats, auth=False)
-                    disabled_hit.update(remaining)
                     break
                 except QuotaExceededError as e:
                     self._disable_provider(provider.name, e, stats, auth=False)
-                    disabled_hit.update(remaining)
                     break
                 except ProviderAuthError as e:
                     self._disable_provider(provider.name, e, stats, auth=True)
-                    disabled_hit.update(remaining)
                     break
                 except SubtitleProviderError as e:
                     errored[lang].add(provider.name)
@@ -517,7 +530,6 @@ class SyncEngine:
                     if frozen:
                         # 本次失败触发熔断：本轮立即停用该源，不再尝试后续语言/条目
                         self._disable_provider(provider.name, ProviderFrozenError(str(frozen)), stats, auth=False)
-                        disabled_hit.update(remaining)
                         break
                     continue
                 if not candidates:
@@ -531,15 +543,12 @@ class SyncEngine:
                         out_path = self._save_subtitle(item, lang, downloaded, cand)
                     except ProviderFrozenError as e:
                         self._disable_provider(provider.name, e, stats, auth=False)
-                        disabled_hit.update(remaining)
                         break
                     except QuotaExceededError as e:
                         self._disable_provider(provider.name, e, stats, auth=False)
-                        disabled_hit.update(remaining)
                         break
                     except ProviderAuthError as e:
                         self._disable_provider(provider.name, e, stats, auth=True)
-                        disabled_hit.update(remaining)
                         break
                     except DownloadError as e:
                         errored[lang].add(provider.name)
@@ -551,7 +560,6 @@ class SyncEngine:
                         frozen = provider.freeze_reason()
                         if frozen:
                             self._disable_provider(provider.name, ProviderFrozenError(str(frozen)), stats, auth=False)
-                            disabled_hit.update(remaining)
                             break
                         continue
                     except OSError as e:
@@ -592,7 +600,6 @@ class SyncEngine:
                     succeeded = True
                     break
                 if provider.name in self._disabled:
-                    disabled_hit.update(remaining)
                     break
                 if succeeded:
                     continue
@@ -600,12 +607,7 @@ class SyncEngine:
 
         if downloaded_here >= cfg.max_subs_per_item:
             return  # 已达本媒体上限，未处理的语言不记录状态，留待下轮自然评估
-        any_disabled = self._any_provider_disabled()
         for lang in remaining:
-            if disabled_hit or any_disabled:
-                stats.deferred += 1
-                self.logger.debug("字幕源暂不可用或受限，稍后重试 [%s] %s", lang, item.label)
-                continue
             if errored[lang]:
                 err = last_error.get(lang, "所有候选均下载失败")
                 prov = ",".join(sorted(errored[lang]))
@@ -625,12 +627,12 @@ class SyncEngine:
     # ------------------------------------------------------------------
     def _save_subtitle(self, item: MediaItem, lang: str, downloaded: DownloadedSubtitle, cand: SubtitleCandidate) -> str:
         ext = resolve_ext(candidate_format=cand.format, downloaded_ext=downloaded.ext, file_name=downloaded.file_name)
+        data, ext = prepare_subtitle_ex(downloaded.content, ext)
         out_path = subtitle_output_path(item.path, lang, ext)
         if os.path.exists(out_path):
             # 已有同名目标字幕（例如其他进程刚写入）：不覆盖
             self.logger.info("目标字幕文件已存在，未覆盖: %s", out_path)
             return out_path
-        data = prepare_subtitle(downloaded.content, ext)
         self._atomic_write(out_path, data)
         return out_path
 

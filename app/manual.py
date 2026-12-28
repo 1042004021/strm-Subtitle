@@ -30,7 +30,7 @@ from .naming import (
 from .providers import create_providers
 from .providers.base import SubtitleProvider
 from .state import State
-from .subtitles import prepare_subtitle, resolve_ext
+from .subtitles import prepare_subtitle_ex, resolve_ext
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
@@ -38,7 +38,7 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 def media_item_from_row(row: dict) -> MediaItem:
     """从 media 表快照行还原 MediaItem（已有语言作为 emby_existing 参与缺失判断）。"""
     existing = {x for x in (row.get("existing_langs") or "").split(",") if x}
-    return MediaItem(
+    item = MediaItem(
         path=row["path"],
         kind=row["kind"],
         title=row["title"],
@@ -52,6 +52,8 @@ def media_item_from_row(row: dict) -> MediaItem:
         emby_unlabeled=bool(row.get("unlabeled")),
         meta_source=row.get("meta_source") or "local",
     )
+    SyncEngine._fill_missing(item)
+    return item
 
 
 def _within_media_paths(cfg: Config, path: str) -> bool:
@@ -285,7 +287,7 @@ def download_candidate(
             return {"ok": False, "message": "候选字幕已失效（源站结果可能已变化），请重新搜索"}
         downloaded = provider.download(cand)
         ext = resolve_ext(candidate_format=cand.format, downloaded_ext=downloaded.ext, file_name=downloaded.file_name)
-        data = prepare_subtitle(downloaded.content, ext)
+        data, ext = prepare_subtitle_ex(downloaded.content, ext)
         out_path = subtitle_output_path(item.path, lang, ext)
         existed = os.path.exists(out_path)
         SyncEngine._atomic_write(out_path, data)
@@ -348,7 +350,7 @@ def upload_subtitle(
         if item is None:
             return {"ok": False, "message": "媒体条目不存在（请先完成一次媒体库同步）"}
         try:
-            data = prepare_subtitle(raw, ext)
+            data, ext = prepare_subtitle_ex(raw, ext)
         except DownloadError as e:
             return {"ok": False, "message": f"字幕校验失败：{e}"}
         out_path = subtitle_output_path(item.path, lang, ext)

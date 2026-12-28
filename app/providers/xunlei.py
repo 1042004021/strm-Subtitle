@@ -36,7 +36,7 @@ MAX_SUBTITLE_BYTES = 20 * 1024 * 1024
 _CACHE_MAX = 512
 _FORMAT_BONUS = {"srt": 3.0, "vtt": 2.0, "ass": 1.5, "ssa": 1.0, "sub": 0.5}
 _UNKNOWN_LANG_MARKERS = ("未知", "其他", "其它", "unknown", "other")
-_TITLE_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+", re.IGNORECASE)
+_TITLE_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+", re.IGNORECASE)
 
 
 def _simple_title(simple_name: str) -> str:
@@ -54,7 +54,10 @@ def _title_match(item: MediaItem, texts: tuple[str, ...]) -> bool:
     所以用标题 token 覆盖率做一次校验（标题的 60% 词元需出现在候选的
     simple_name / name 中；中西文混合标题也能处理）。
     """
-    targets = [t for t in (item.title, item.original_title) if t and t.strip()]
+    targets = [
+        t for t in (item.title, item.original_title, *(getattr(item, "title_aliases", []) or []))
+        if t and t.strip()
+    ]
     if not targets:
         return True
     cand_text = " ".join(x for x in texts if x)
@@ -69,7 +72,14 @@ def _title_match(item: MediaItem, texts: tuple[str, ...]) -> bool:
         toks = [tok.lower() for tok in _TITLE_TOKEN_RE.findall(target)]
         if not toks:
             continue
-        hit = sum(1 for tok in toks if tok in cand_tokens)
+        hit = 0
+        for tok in toks:
+            if tok in cand_tokens:
+                hit += 1
+            elif len(tok) >= 3 and tok in cand_norm:
+                hit += 1
+            elif len(tok) >= 2 and any("\u4e00" <= ch <= "\u9fff" for ch in tok) and tok in cand_norm:
+                hit += 1
         if hit / len(toks) >= 0.6:
             return True
     return False

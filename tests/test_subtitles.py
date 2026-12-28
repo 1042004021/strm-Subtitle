@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from app.archives import detect_archive_kind, extract_archive
 from app.http import HttpClient, HttpError
 from app.models import DownloadError
-from app.subtitles import prepare_subtitle, resolve_ext, _zip_name
+from app.subtitles import prepare_subtitle, prepare_subtitle_ex, resolve_ext, _zip_name
 from tests.helpers import FakeHttpServer, make_srt
 
 
@@ -83,11 +83,55 @@ class TestPrepareSubtitle(unittest.TestCase):
 
     def test_ass_validation(self):
         ass = ("[Script Info]\nTitle: test\n\n[Events]\n"
-               "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,你好\n").encode("utf-8")
+               "Dialogue: 0,0:00:01.00,0:00:02.00,Default,0,0,0,,你好\n").encode("utf-8")
         out = prepare_subtitle(ass, "ass")
         self.assertIn("Dialogue:".encode(), out)
+        # 内容实际是 SRT 时按实际格式识别，不再因为声明 ext=ass 就误拒
+        data, actual = prepare_subtitle_ex(make_srt(["这是 srt 不是 ass"]), "ass")
+        self.assertEqual(actual, "srt")
+        self.assertIn(b"-->", data)
         with self.assertRaises(DownloadError):
-            prepare_subtitle(make_srt(["这是 srt 不是 ass"]), "ass")
+            prepare_subtitle(b"this is definitely not a subtitle", "ass")
+
+    def test_ass_content_mislabeled_as_srt(self):
+        ass = ("[Script Info]\nTitle: test\n\n[Events]\n"
+               "Dialogue: 0,0:00:01.00,0:00:02.00,Default,0,0,0,,你好\n").encode("utf-8-sig")
+        data, actual = prepare_subtitle_ex(ass, "srt")
+        self.assertEqual(actual, "ass")
+        out = data.decode("utf-8")
+        self.assertIn("[Script Info]", out)
+        self.assertIn("Dialogue:", out)
+
+    def test_ass_trailing_nul_padding(self):
+        ass = ("[Script Info]\nTitle: test\n\n[Events]\n"
+               "Dialogue: 0,0:00:01.00,0:00:02.00,Default,0,0,0,,你好\n").encode("utf-8")
+        for suffix in (b"\x00" * 600, b"\x00" * 600 + b"\n"):
+            with self.subTest(suffix=suffix[-1:]):
+                data, actual = prepare_subtitle_ex(ass + suffix, "ass")
+                self.assertEqual(actual, "ass")
+                self.assertNotIn(b"\x00", data)
+                self.assertIn("你好".encode("utf-8"), data)
+        with self.assertRaises(DownloadError):
+            prepare_subtitle_ex(ass.replace("你好".encode("utf-8"), "你\x00好".encode("utf-8")), "ass")
+
+    def test_srt_single_dash_timeline_normalized(self):
+        raw = "1\r\n00:00:09,163-00:00:13,518\r\n不要问什么\r\n".encode("utf-8-sig")
+        out = prepare_subtitle(raw, "srt")
+        text = out.decode("utf-8")
+        self.assertIn("00:00:09,163 --> 00:00:13,518", text)
+        self.assertIn("不要问什么", text)
+
+    def test_utf16_without_bom_and_corrupt_prefix(self):
+        ssa = ("[Script Info]\nTitle: test\n\n[Events]\n"
+               "Dialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0,0,0,,你好世界\n").encode("utf-16-le")
+        # 部分迅雷字幕 BOM 被替换成了两个 UTF-8 替换字符，后面正文仍是 UTF-16LE
+        data, actual = prepare_subtitle_ex(b"\xef\xbf\xbd\xef\xbf\xbd" + ssa, "ssa")
+        self.assertIn(actual, ("ssa", "ass"))
+        self.assertIn("你好世界".encode("utf-8"), data)
+        # 无 BOM 的 UTF-16LE SRT
+        srt = make_srt(["无 BOM 的 UTF16 字幕"]).decode("utf-8").encode("utf-16-le")
+        out = prepare_subtitle(srt, "srt")
+        self.assertIn("无 BOM 的 UTF16 字幕".encode("utf-8"), out)
 
     def test_dialogue_with_html_should_reject_html_top(self):
         with self.assertRaises(DownloadError):

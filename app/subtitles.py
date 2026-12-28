@@ -6,7 +6,7 @@ import io
 import os
 import re
 import zipfile
-from typing import Iterable
+from typing import Iterable, Optional
 
 from .models import DownloadError
 from .naming import ALLOWED_SUBTITLE_EXTS
@@ -87,6 +87,49 @@ def _cjk_score(text: str) -> int:
     return sum(1 for ch in text if ch in _COMMON_SET)
 
 
+_UTF16_LE_SCRIPT_INFO = b"[\x00S\x00c\x00r\x00i\x00p\x00t\x00 \x00I\x00n\x00f\x00o\x00]"
+_UTF16_BE_SCRIPT_INFO = b"\x00[\x00S\x00c\x00r\x00i\x00p\x00t\x00 \x00I\x00n\x00f\x00o\x00]"
+_UTF16_LE_SRT_HEAD = b"1\x00\r\x00\n\x00"
+_UTF16_BE_SRT_HEAD = b"\x001\x00\r\x00\n\x00"
+
+
+def _decode_utf16_body(body: bytes, encoding: str) -> str:
+    if len(body) % 2:
+        body = body[:-1]
+    text = body.decode(encoding, errors="replace")
+    # 某些字幕文件在 UTF-16 正文前残留少量损坏前缀，识别到头部后截掉
+    for marker in ("[Script Info]", "[Events]", "1\r\n"):
+        idx = text.find(marker)
+        if 0 < idx <= 64 and not any(ch.isalnum() or "\u4e00" <= ch <= "\u9fff" for ch in text[:idx]):
+            return text[idx:]
+    return text
+
+
+def _decode_utf16_without_bom(data: bytes) -> Optional[str]:
+    """识别没有 BOM（或 BOM 已损坏成 UTF-8 替换符）的 UTF-16 字幕。"""
+    for sig, encoding in (
+        (_UTF16_LE_SCRIPT_INFO, "utf-16-le"),
+        (_UTF16_BE_SCRIPT_INFO, "utf-16-be"),
+        (_UTF16_LE_SRT_HEAD, "utf-16-le"),
+        (_UTF16_BE_SRT_HEAD, "utf-16-be"),
+    ):
+        pos = data.find(sig)
+        if 0 <= pos <= 64:
+            return _decode_utf16_body(data[pos:], encoding)
+    sample = data[:4096]
+    if len(sample) < 8:
+        return None
+    pairs = len(sample) // 2
+    even_nulls = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+    odd_nulls = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+    min_nulls = max(4, pairs // 5)
+    if odd_nulls >= min_nulls and even_nulls * 4 <= odd_nulls:
+        return _decode_utf16_body(data, "utf-16-le")
+    if even_nulls >= min_nulls and odd_nulls * 4 <= even_nulls:
+        return _decode_utf16_body(data, "utf-16-be")
+    return None
+
+
 def _decode_to_utf8(data: bytes) -> str:
     """把字幕字节解码为字符串（优先 UTF-8，其次 UTF-16，再猜 GB18030 / Big5）。"""
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -96,6 +139,9 @@ def _decode_to_utf8(data: bytes) -> str:
             return body.decode("utf-16")
         except UnicodeDecodeError:
             return body.decode("utf-16", errors="replace")
+    utf16 = _decode_utf16_without_bom(data)
+    if utf16 is not None:
+        return utf16
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -119,6 +165,36 @@ def _decode_to_utf8(data: bytes) -> str:
 
 
 _MICRODVD_RE = re.compile(r"^\{\d+\}\{\d*\}")
+_SRT_DASH_TIMELINE_RE = re.compile(
+    r"(?m)^(\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*[-–—]\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*$"
+)
+
+
+def detect_subtitle_format(text: str, declared_ext: str = "") -> str:
+    """根据实际内容识别字幕格式，修正源站把 ASS/SSA/VTT 标成 SRT 的情况。"""
+    s = text.lstrip("\ufeff").strip()
+    head = s[:8192].lower()
+    declared = (declared_ext or "").strip().lower().lstrip(".")
+    if not s:
+        return declared if declared in ALLOWED_SUBTITLE_EXTS else "srt"
+    if _MICRODVD_RE.match(s):
+        return "sub"
+    if head.startswith("webvtt"):
+        return "vtt"
+    if (
+        "[script info]" in head
+        or "[v4+ styles]" in head
+        or "[v4 styles]" in head
+        or re.search(r"(?m)^dialogue\s*:", s[:8192], re.IGNORECASE)
+    ):
+        if "[v4 styles]" in head and "[v4+ styles]" not in head:
+            return "ssa"
+        return "ass"
+    if "-->" in s:
+        return "vtt" if declared == "vtt" else "srt"
+    if declared in ALLOWED_SUBTITLE_EXTS:
+        return declared
+    return "srt"
 
 
 def _validate(text: str, ext: str) -> None:
@@ -146,19 +222,36 @@ def _validate(text: str, ext: str) -> None:
             raise DownloadError("不是有效的 SUB 字幕")
 
 
-def prepare_subtitle(data: bytes, ext: str) -> bytes:
-    """处理下载到的原始字幕：解包 -> 转 UTF-8 -> 校验 -> 返回 UTF-8 字节。"""
+def prepare_subtitle_ex(data: bytes, ext: str) -> tuple[bytes, str]:
+    """处理下载到的原始字幕，返回 (UTF-8 字节, 实际格式扩展名)。
+
+    处理顺序：解包 -> 转 UTF-8 -> 去掉尾部 NUL 填充 -> 识别实际格式 -> 校验。
+    """
     if not data:
         raise DownloadError("字幕内容为空")
     if len(data) > MAX_SUBTITLE_BYTES:
         raise DownloadError(f"字幕文件过大（>{MAX_SUBTITLE_BYTES // 1024 // 1024}MB）")
     ext = (ext or "srt").strip().lower().lstrip(".")
+    if ext not in ALLOWED_SUBTITLE_EXTS:
+        ext = "srt"
     raw = _try_unwrap(data)
     if len(raw) > MAX_SUBTITLE_BYTES:
         raise DownloadError("解包后的字幕文件过大")
     text = _decode_to_utf8(raw)
-    _validate(text, ext)
+    # 个别 CDN 返回的 ASS/SRT 末尾带 NUL 填充（可能还夹杂末尾换行）；只清理尾部，
+    # 正文中的 NUL 仍判为二进制。兼容把时间轴写成单个连字符的 SRT。
+    if "\x00" in text:
+        text = re.sub(r"[\x00 \t\r\n]+$", "", text)
+    if "-->" not in text:
+        text = _SRT_DASH_TIMELINE_RE.sub(r"\1 --> \2", text)
+    actual_ext = detect_subtitle_format(text, ext)
+    _validate(text, actual_ext)
     out = text.encode("utf-8")
     if len(out) > MAX_SUBTITLE_BYTES:
         raise DownloadError("转换后的字幕文件过大")
-    return out
+    return out, actual_ext
+
+
+def prepare_subtitle(data: bytes, ext: str) -> bytes:
+    """处理下载到的原始字幕：解包 -> 转 UTF-8 -> 校验 -> 返回 UTF-8 字节。"""
+    return prepare_subtitle_ex(data, ext)[0]

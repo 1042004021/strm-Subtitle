@@ -19,6 +19,7 @@ from app.naming import (
     output_language_tag,
     parse_media_filename,
     parse_target_languages,
+    prefer_local_episode,
     subtitle_output_path,
     title_similarity,
 )
@@ -228,6 +229,20 @@ class TestFilenameParsing(unittest.TestCase):
         self.assertGreater(title_similarity("The Wandering Earth", "Wandering Earth 2019"), 0.7)
         self.assertLess(title_similarity("Inception", "Interstellar"), 0.5)
         self.assertEqual(title_similarity("", "x"), 0.0)
+
+    def test_prefer_local_episode_fixes_emby_misparse(self):
+        # Emby 把文件名中的 hash 误当季/集：本地 Season 01 + [13] 更可信
+        path = "/strm/TV/假面骑士OOO 欧兹 (2010)/Season 01/[KRL][Kamen Rider OOO][13][BDRip][1080P][x265_AC3][Main10][4E257FAE].strm"
+        self.assertTrue(prefer_local_episode(path, 4, 257))
+        # Emby 把年份 2023 当成季号：本地 Season 02 + EP01 更可信
+        path2 = "/strm/TV/假如…？ (2021) {tmdb-91363}/Season 02/假如…？.第二季.2023.EP01.HD1080P.X264.AAC.English.CHS-ENG.BDYS.strm"
+        self.assertTrue(prefer_local_episode(path2, 2023, 1))
+        # Emby 把年份 2019 当集号
+        path3 = "/strm/TV/寻出个黎明 (2019)/Daybreak.S01.2019.E02.NF.WEB-DL.1080p.DD+5.1.H264-LeagueNF.strm"
+        self.assertTrue(prefer_local_episode(path3, 1, 2019))
+        # 正常一致的 Emby 元数据不被覆盖
+        path4 = "/strm/TV/Breaking Bad/Season 1/Breaking Bad.S01E02.1080p.mkv"
+        self.assertFalse(prefer_local_episode(path4, 1, 2))
 
     def test_skip_whitelist_matching(self):
         patterns = ["国语", "/strm/TV/假面骑士 Saber 圣刃 (2020)", "Some Show"]

@@ -254,25 +254,76 @@ def _split_csv(value: Any) -> list[str]:
     return [x for x in str(value or "").split(",") if x]
 
 
-def _library_summary(db_path: str) -> dict[str, Any]:
+def _skip_variants(patterns: Any) -> list[str]:
+    """预先规范化跳过名单，供批量统计/列表筛选复用，避免每行重复构造集合。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in patterns or []:
+        needle = str(raw or "").strip().casefold()
+        if not needle:
+            continue
+        for variant in (needle, needle.replace("\\", "/")):
+            if variant and variant not in seen:
+                seen.add(variant)
+                out.append(variant)
+    return out
+
+
+def _matches_skip_variants(
+    variants: list[str], *, path: Any = "", title: Any = "", original_title: Any = "",
+) -> bool:
+    if not variants:
+        return False
+    path_s = str(path or "").casefold()
+    haystacks = [path_s, path_s.replace("\\", "/")]
+    title_s = str(title or "").casefold()
+    original_s = str(original_title or "").casefold()
+    base_s = os.path.basename(path_s)
+    if title_s:
+        haystacks.append(title_s)
+    if original_s:
+        haystacks.append(original_s)
+    if base_s:
+        haystacks.append(base_s)
+    return any(variant in hay for variant in variants for hay in haystacks)
+
+
+def _library_summary(
+    db_path: str, *, skip_patterns: Any = None, auto_skip_domestic: bool = False,
+) -> dict[str, Any]:
     def fn(con: sqlite3.Connection) -> dict[str, Any]:
         row = con.execute(
             "SELECT COUNT(*), "
-            "COALESCE(SUM(CASE WHEN missing_langs != '' THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN missing_langs = '' THEN 1 ELSE 0 END), 0), "
             "COALESCE(SUM(CASE WHEN kind = 'movie' THEN 1 ELSE 0 END), 0), "
             "COALESCE(SUM(CASE WHEN kind = 'episode' THEN 1 ELSE 0 END), 0) FROM media"
         ).fetchone()
-        total, missing, movies, episodes = (int(x or 0) for x in row)
+        total, have, movies, episodes = (int(x or 0) for x in row)
+        missing = 0
+        skipped = 0
         by_lang: dict[str, int] = {}
-        for r in con.execute("SELECT missing_langs FROM media WHERE missing_langs != ''"):
-            for lang in _split_csv(r[0]):
+        variants = _skip_variants(skip_patterns)
+        for r in con.execute(
+            "SELECT path, title, original_title, missing_langs, domestic FROM media WHERE missing_langs != ''"
+        ):
+            is_skipped = _matches_skip_variants(
+                variants, path=r["path"], title=r["title"], original_title=r["original_title"] or "",
+            ) or bool(auto_skip_domestic and r["domestic"])
+            if is_skipped:
+                skipped += 1
+                continue
+            missing += 1
+            for lang in _split_csv(r["missing_langs"]):
                 by_lang[lang] = by_lang.get(lang, 0) + 1
         return {
-            "total": total, "missing": missing, "have": max(0, total - missing),
+            "total": total, "missing": missing, "have": have, "skipped": skipped,
             "movies": movies, "episodes": episodes, "missing_by_lang": by_lang,
         }
 
-    return _db_read(db_path, fn) or {"total": 0, "missing": 0, "have": 0, "movies": 0, "episodes": 0, "missing_by_lang": {}}
+    return _db_read(db_path, fn) or {
+        "total": 0, "missing": 0, "have": 0, "skipped": 0,
+        "movies": 0, "episodes": 0, "missing_by_lang": {},
+    }
 
 
 def _attempts_by_path(con: sqlite3.Connection, media_path: str) -> dict[str, dict[str, Any]]:
@@ -295,22 +346,34 @@ def _attempt_state(missing: list[str], attempts: dict[str, dict[str, Any]]) -> t
     return "pending", last
 
 
-def _media_brief(row: sqlite3.Row, attempts: dict[str, dict[str, Any]], skip_patterns: Any = None) -> dict[str, Any]:
+def _media_brief(
+    row: sqlite3.Row, attempts: dict[str, dict[str, Any]], skip_patterns: Any = None,
+    *, auto_skip_domestic: bool = False, skip_variants_list: Optional[list[str]] = None,
+) -> dict[str, Any]:
     existing = _split_csv(row["existing_langs"])
     missing = _split_csv(row["missing_langs"])
     state, last = _attempt_state(missing, attempts)
-    skipped = is_whitelisted_media(
-        skip_patterns or [],
-        path=row["path"],
-        title=row["title"],
-        original_title=row["original_title"] or "",
-    )
+    if skip_variants_list is not None:
+        skipped = _matches_skip_variants(
+            skip_variants_list,
+            path=row["path"], title=row["title"], original_title=row["original_title"] or "",
+        )
+    else:
+        skipped = is_whitelisted_media(
+            skip_patterns or [],
+            path=row["path"],
+            title=row["title"],
+            original_title=row["original_title"] or "",
+        )
+    keys = row.keys()
+    auto_skipped = bool(auto_skip_domestic and ("domestic" in keys) and row["domestic"])
     return {
         "path": row["path"], "kind": row["kind"], "title": row["title"],
         "original_title": row["original_title"], "year": row["year"],
         "season": row["season"], "episode": row["episode"],
         "existing": existing, "missing": missing, "unlabeled": bool(row["unlabeled"]),
-        "skipped": skipped,
+        "skipped": skipped, "auto_skipped": auto_skipped,
+        "search_skipped": bool(skipped or auto_skipped),
         "updated_at": row["updated_at"], "attempt_state": state, "last_attempt_at": last,
     }
 
@@ -405,11 +468,13 @@ def _card_matches(card: dict[str, Any], *, q: str, status: str, kind: str, lang:
     if kind == "episode" and not is_series:
         return False
     members = card["episodes"] if is_series else [card]
-    if status == "missing" and not any(m["missing"] for m in members):
+    if status == "missing" and not any(m["missing"] and not m.get("search_skipped") for m in members):
         return False
     if status == "have" and any(m["missing"] for m in members):
         return False
-    if lang and not any(lang in (m["missing"] or []) for m in members):
+    if lang and not any(
+        lang in (m["missing"] or []) and not m.get("search_skipped") for m in members
+    ):
         return False
     if q:
         hit = False
@@ -426,7 +491,7 @@ def _card_matches(card: dict[str, Any], *, q: str, status: str, kind: str, lang:
 
 def _read_library(
     db_path: str, *, q: str = "", status: str = "missing", kind: str = "", lang: str = "",
-    limit: int = 20, offset: int = 0, skip_patterns: Any = None,
+    limit: int = 20, offset: int = 0, skip_patterns: Any = None, auto_skip_domestic: bool = False,
 ) -> dict[str, Any]:
     """媒体库卡片数据：电影独立成卡；剧集按「剧名 + 年份」聚合为一张卡片。
 
@@ -439,7 +504,7 @@ def _read_library(
 
     def fn(con: sqlite3.Connection) -> dict[str, Any]:
         rows = con.execute(
-            "SELECT path, kind, title, original_title, year, season, episode, existing_langs, missing_langs, unlabeled, updated_at "
+            "SELECT path, kind, title, original_title, year, season, episode, existing_langs, missing_langs, unlabeled, updated_at, domestic "
             "FROM media"
         ).fetchall()
         attempts_map: dict[str, dict[str, dict[str, Any]]] = {}
@@ -450,8 +515,12 @@ def _read_library(
 
         movies: list[dict[str, Any]] = []
         series: dict[str, list[dict[str, Any]]] = {}
+        variants = _skip_variants(skip_patterns)
         for r in rows:
-            brief = _media_brief(r, attempts_map.get(r["path"], {}), skip_patterns)
+            brief = _media_brief(
+                r, attempts_map.get(r["path"], {}), skip_patterns,
+                auto_skip_domestic=auto_skip_domestic, skip_variants_list=variants,
+            )
             if r["kind"] == "episode":
                 series.setdefault(_series_key(brief["title"]), []).append(brief)
             else:
@@ -542,7 +611,9 @@ def _card_all_skipped(members: list[dict[str, Any]], patterns: list[str]) -> boo
     )
 
 
-def _read_item_detail(db_path: str, media_path: str, skip_patterns: Any = None) -> Optional[dict[str, Any]]:
+def _read_item_detail(
+    db_path: str, media_path: str, skip_patterns: Any = None, *, auto_skip_domestic: bool = False,
+) -> Optional[dict[str, Any]]:
     def fn(con: sqlite3.Connection) -> Optional[dict[str, Any]]:
         row = con.execute("SELECT * FROM media WHERE path=?", (media_path,)).fetchone()
         if row is None:
@@ -559,7 +630,9 @@ def _read_item_detail(db_path: str, media_path: str, skip_patterns: Any = None) 
             (media_path,),
         ).fetchall()
         return {
-            "item": _media_brief(row, attempts, skip_patterns),
+            "item": _media_brief(
+                row, attempts, skip_patterns, auto_skip_domestic=auto_skip_domestic,
+            ),
             "attempts": [dict(r) for r in detail_attempts],
             "downloads": [dict(r) for r in downloads],
         }
@@ -870,7 +943,10 @@ def make_handler(store: SettingsStore, status: Optional[LiveStatus], logger: log
                         "by_provider": overview["by_provider"],
                         "by_language": overview["by_language"],
                         "runs": overview["runs"],
-                        "library": _library_summary(cfg.db_path),
+                        "library": _library_summary(
+                            cfg.db_path, skip_patterns=cfg.subtitle_skip_whitelist,
+                            auto_skip_domestic=cfg.auto_skip_domestic,
+                        ),
                     })
                     return
                 if path == "/api/library":
@@ -878,13 +954,20 @@ def make_handler(store: SettingsStore, status: Optional[LiveStatus], logger: log
                         cfg.db_path, q=p("q"), status=p("status", "missing"), kind=p("kind"), lang=p("lang"),
                         limit=as_int("limit", 20, 1, _MAX_LIMIT), offset=as_int("offset", 0, 0, 10**9),
                         skip_patterns=cfg.subtitle_skip_whitelist,
+                        auto_skip_domestic=cfg.auto_skip_domestic,
                     )
-                    result["summary"] = _library_summary(cfg.db_path)
+                    result["summary"] = _library_summary(
+                        cfg.db_path, skip_patterns=cfg.subtitle_skip_whitelist,
+                        auto_skip_domestic=cfg.auto_skip_domestic,
+                    )
                     self._json(result)
                     return
                 if path == "/api/item":
                     media_path = p("path")
-                    detail = _read_item_detail(cfg.db_path, media_path, cfg.subtitle_skip_whitelist)
+                    detail = _read_item_detail(
+                        cfg.db_path, media_path, cfg.subtitle_skip_whitelist,
+                        auto_skip_domestic=cfg.auto_skip_domestic,
+                    )
                     if detail is None:
                         self._json({"error": "not found", "message": "媒体条目不存在"}, 404)
                         return

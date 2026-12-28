@@ -310,17 +310,18 @@
         <div>
           <div class="label">媒体库字幕覆盖情况（最近一次扫描快照）</div>
           <div class="hero-title" style="font-size:18px">缺失字幕的影片 / 剧集一览</div>
-          <div class="hero-sub">可直接查看缺失语言、重试、手动搜索下载或上传本地字幕；同一部剧的所有集合并为一张卡片，点击卡片查看各集状态并逐集操作。</div>
+          <div class="hero-sub">可直接查看缺失语言、重试、手动搜索下载或上传本地字幕；同一部剧的所有集合并为一张卡片，点击卡片查看各集状态并逐集操作；缺失字幕统计不含已跳过搜索的条目。</div>
         </div>
         <div class="pills" id="libLangDist" style="justify-content:flex-end; max-width:520px"></div>
       </div>
       <div id="libMapBox" class="map-box"></div>
     </section>
 
-    <section class="cards cards-5">
+    <section class="cards cards-6">
       <div class="stat"><div class="k">媒体总数</div><div id="libTotal" class="v">—</div></div>
-      <div class="stat"><div class="k">缺失字幕</div><div id="libMissing" class="v amber">—</div></div>
+      <div class="stat"><div class="k">缺失字幕</div><div id="libMissing" class="v amber" title="不含已跳过搜索的条目">—</div></div>
       <div class="stat"><div class="k">已有字幕</div><div id="libHave" class="v green">—</div></div>
+      <div class="stat"><div class="k">已跳过搜索</div><div id="libSkipped" class="v" title="缺少字幕但已跳过搜索的条目">—</div></div>
       <div class="stat"><div class="k">电影</div><div id="libMovies" class="v blue">—</div></div>
       <div class="stat"><div class="k">剧集（集数）</div><div id="libEpisodes" class="v purple">—</div></div>
     </section>
@@ -620,11 +621,12 @@
     });
   }
   function renderLibrarySummary(lib) {
-    lib = lib || { total: 0, missing: 0, have: 0, movies: 0, episodes: 0, missing_by_lang: {} };
+    lib = lib || { total: 0, missing: 0, have: 0, skipped: 0, movies: 0, episodes: 0, missing_by_lang: {} };
     L.summary = lib;
     $('libTotal').textContent = Number(lib.total || 0).toLocaleString();
     $('libMissing').textContent = Number(lib.missing || 0).toLocaleString();
     $('libHave').textContent = Number(lib.have || 0).toLocaleString();
+    $('libSkipped').textContent = Number(lib.skipped || 0).toLocaleString();
     $('libMovies').textContent = Number(lib.movies || 0).toLocaleString();
     $('libEpisodes').textContent = Number(lib.episodes || 0).toLocaleString();
     var nb = $('navMissing');
@@ -632,7 +634,9 @@
     var langs = lib.missing_by_lang || {};
     $('libLangDist').innerHTML = Object.keys(langs).length
       ? Object.keys(langs).map(function (l) { return '<span class="pill miss">' + esc(langName(l)) + ' 缺 ' + Number(langs[l]).toLocaleString() + '</span>'; }).join('')
-      : '<span class="pill st-ok">全部媒体均有目标语言字幕</span>';
+      : (Number(lib.skipped || 0) > 0
+          ? '<span class="pill st-skip">待补字幕已全部跳过搜索</span>'
+          : '<span class="pill st-ok">全部媒体均有目标语言字幕</span>');
   }
   function renderStatus(data) {
     S.data = data;

@@ -777,6 +777,46 @@ def parse_media_filename(path: str) -> ParsedMedia:
     return ParsedMedia("movie", file_title or (folder_title if folder_ok else "") or _clean_title(stem))
 
 
+def prefer_local_episode(
+    path: str,
+    season: Optional[int],
+    episode: Optional[int],
+    parsed: Optional[ParsedMedia] = None,
+) -> bool:
+    """判断是否应使用本地路径解析出的季/集覆盖 Emby 元数据。
+
+    仅修正明显异常的 Emby 解析（年份被当成季/集、超大编号）或本地路径存在明确
+    季目录 / 标准 SxxExx 标记且与 Emby 冲突的情况，避免误改正常的剧集编号。
+    """
+    parsed = parsed or parse_media_filename(path)
+    if parsed.kind != "episode" or parsed.season is None or parsed.episode is None:
+        return False
+    if season == parsed.season and episode == parsed.episode:
+        return False
+
+    def implausible(value: Optional[int], *, is_season: bool) -> bool:
+        if value is None or value < 0:
+            return True
+        if value >= 1900:
+            return True
+        if is_season and value > 99:
+            return True
+        if not is_season and (value > 999 or value == 0):
+            return True
+        return False
+
+    if implausible(season, is_season=True) or implausible(episode, is_season=False):
+        return True
+    p = Path(path)
+    parent_season = _season_from_dir(p.parent.name)
+    if parent_season is not None and parent_season == parsed.season:
+        return True
+    m = _EP_SE_RE.search(p.stem)
+    if m and int(m.group(1)) == parsed.season and int(m.group(2)) == parsed.episode:
+        return True
+    return False
+
+
 def is_meaningful_name(stem: str) -> bool:
     """去掉集数、年份、压制参数后，文件名是否还包含足够的标题信息。"""
     text = stem or ""

@@ -225,6 +225,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return run_check(store.get(), logger)
 
     cfg = store.get()
+    if not cfg.dry_run:
+        try:
+            State(cfg.db_path).init().close()
+        except Exception as e:
+            logger.warning("初始化状态数据库失败: %s", e)
     if cfg.assrt_api_base.lower().startswith("http://"):
         logger.warning("伪射手 API 地址使用 HTTP 明文传输，Token 可能被窃听，建议改用 HTTPS（https://api.assrt.net/v1）")
 

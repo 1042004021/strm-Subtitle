@@ -113,6 +113,21 @@ class TestQueries(unittest.TestCase):
         self.assertTrue(_title_match(zh, ("庆余年(2019)S01E01", "Qing.Yu.Nian.2019.E01.WEB-DL.srt")))
         self.assertTrue(_title_match(zh, ("Joy of Life S01E01", "Joy.of.Life.S01E01.srt")))
         self.assertFalse(_title_match(zh, ("三体S01E01", "Three.Body.S01E01.srt")))
+        # Emby 本地化标题与迅雷标题不同：通过路径别名 + 片名 token 匹配
+        zio = MediaItem(
+            path="/x/假面骑士 Zi-O 时王 (2018)/Season 01/02.strm", kind="episode",
+            title="假面骑士时王", original_title="仮面ライダージオウ", season=1, episode=2,
+            title_aliases=["假面骑士 Zi-O 时王"],
+        )
+        self.assertTrue(_title_match(zio, ("繁体[SRT]假面骑士Zi-O(2017)S01E02", "[OZC-Live]Kamen Rider Zi-O ... CHT-HK.srt")))
+        wizard = MediaItem(
+            path="/x/假面骑士 Wizard 巫骑 (2012)/Season 01/14.strm", kind="episode",
+            title="假面骑士巫骑", original_title="仮面ライダーウィザード", season=1, episode=14,
+            title_aliases=["假面骑士 Wizard 巫骑"],
+        )
+        self.assertTrue(_title_match(wizard, ("简体[SRT]假面骑士WizardS01E14", "假面騎士Wizard(仮面ライダーウィザード)  (14).srt")))
+        self.assertFalse(_title_match(zio, ("简体[SRT]假面骑士OOOS01E02", "假面騎士OOO(仮面ライダーオーズ) 第02話.chs.srt")))
+        self.assertFalse(_title_match(wizard, ("简体[SRT]假面骑士OOOS01E14", "假面騎士OOO(仮面ライダーオーズ) 第14話.chs.srt")))
 
     def test_queries_limited(self):
         p = _provider(max_queries=1)

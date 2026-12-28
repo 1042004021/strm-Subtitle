@@ -60,6 +60,7 @@ class MediaItem:
     # Emby 中是否存在“外部但语言未知”的字幕
     emby_unlabeled: bool = False
     meta_source: str = "local"  # "emby" | "local"
+    title_aliases: list[str] = field(default_factory=list)
 
     @property
     def basename(self) -> str:

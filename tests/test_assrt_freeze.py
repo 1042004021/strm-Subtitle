@@ -205,9 +205,10 @@ class TestFreezeInEngineAndManual(unittest.TestCase):
         engine = SyncEngine(cfg, providers, None, st, LOG, now_fn=now_fn)
         stats = engine.run()
         # 前 3 个条目各失败 1 次触发冻结；第 3 条触发熔断后本轮立即停用伪射手，
-        # 第 3/4 条改为 deferred，不再继续打伪射手
-        self.assertEqual(stats.failed, 2)
-        self.assertEqual(stats.deferred, 2)
+        # 第 4 条不再调用伪射手，但迅雷无结果仍记录 no_result（下轮跳过，不再反复搜）
+        self.assertEqual(stats.failed, 3)
+        self.assertEqual(stats.no_result, 1)
+        self.assertEqual(stats.deferred, 0)
         self.assertEqual(stats.provider_errors, 1)
         assrt_search_before = len(ar.requests_for("/v1/sub/search"))
         self.assertGreater(assrt_search_before, 0)
@@ -221,8 +222,8 @@ class TestFreezeInEngineAndManual(unittest.TestCase):
         stats2 = engine2.run()
         self.assertEqual(len(ar.requests_for("/v1/sub/search")), assrt_search_before)
         self.assertEqual(stats2.failed, 0)
-        # 前 2 条在失败重试等待期（retry_later），第 3/4 条上轮 deferred 继续延后
-        self.assertEqual((stats2.retry_later, stats2.deferred), (2, 2))
+        # 4 条都已在等待期（前 3 条 failed 30 分钟，第 4 条 no_result 24 小时），直接跳过
+        self.assertEqual((stats2.retry_later, stats2.deferred), (4, 0))
         self.assertEqual(stats2.provider_errors, 1)
 
         # 冻结期内手动搜索：伪射手直接报冻结错误且不发 HTTP 请求（迅雷仍可用）
