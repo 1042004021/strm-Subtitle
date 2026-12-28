@@ -185,6 +185,12 @@ class TestFilenameParsing(unittest.TestCase):
             ("/strm/TV/相爱穿梭千年 (2015)/01.strm", ("相爱穿梭千年", 1, 1)),
             ("/strm/Anime/JOJO的奇妙冒险 (2012) {tmdb-45790}/Season 01/[Kamigami] JoJo's Bizarre Adventure - 01 [BD x264 1920×1080 FLAC].strm", ("JOJO的奇妙冒险", 1, 1)),
             ("/strm/Anime/名侦探柯南 (1996)/S01_国语/S01E1000_国语.strm", ("名侦探柯南", 1, 1000)),
+            # 压制组 hash 以 E+数字 开头时不能把 hash 当集号
+            ("/strm/TV/假面骑士 Wizard 巫骑 (2012)/Season 01/[KRL][Kamen Rider Wizard][21][BDRip][1080p][x265_FLAC][HEVC][E2408BC6].strm", ("假面骑士 Wizard 巫骑", 1, 21)),
+            ("/strm/TV/假面骑士OOO 欧兹 (2010)/Season 01/[KRL][Kamen Rider OOO][08][BDRip][1080P][x265_AC3][Main10][E4C9DA81].strm", ("假面骑士OOO 欧兹", 1, 8)),
+            ("/strm/TV/假面骑士铠武 (2013)/Season 01/[KRL][Kamen Rider Gaim][39][BDRip][x265_FLAC][1920x1080][HEVC][E845B78A].strm", ("假面骑士铠武", 1, 39)),
+            # 方括号合集编号按首集号解析
+            ("/strm/Anime/辉夜大小姐想让我告白：天才们的恋爱头脑战 (2019)/Season 3/[KTXP+Team.Kaguya][Kaguya_Love_Is_War_3][12-13][GB_CN][HEVC_opus][1080p].strm", ("辉夜大小姐想让我告白：天才们的恋爱头脑战", 3, 12)),
         ]
         for path, (title, season, ep) in cases:
             with self.subTest(path=path):
@@ -240,9 +246,13 @@ class TestFilenameParsing(unittest.TestCase):
         # Emby 把年份 2019 当集号
         path3 = "/strm/TV/寻出个黎明 (2019)/Daybreak.S01.2019.E02.NF.WEB-DL.1080p.DD+5.1.H264-LeagueNF.strm"
         self.assertTrue(prefer_local_episode(path3, 1, 2019))
-        # 正常一致的 Emby 元数据不被覆盖
+        # 正常一致的 Emby 元数据不被覆盖（含 hash 以 E 开头的文件名与合集集号）
         path4 = "/strm/TV/Breaking Bad/Season 1/Breaking Bad.S01E02.1080p.mkv"
         self.assertFalse(prefer_local_episode(path4, 1, 2))
+        path5 = "/strm/TV/假面骑士 Wizard 巫骑 (2012)/Season 01/[KRL][Kamen Rider Wizard][21][BDRip][1080p][x265_FLAC][HEVC][E2408BC6].strm"
+        self.assertFalse(prefer_local_episode(path5, 1, 21))
+        path6 = "/strm/Anime/辉夜大小姐想让我告白：天才们的恋爱头脑战 (2019)/Season 3/[KTXP+Team.Kaguya][Kaguya_Love_Is_War_3][12-13][GB_CN][HEVC_opus][1080p].strm"
+        self.assertFalse(prefer_local_episode(path6, 3, 12))
 
     def test_skip_whitelist_matching(self):
         patterns = ["国语", "/strm/TV/假面骑士 Saber 圣刃 (2020)", "Some Show"]

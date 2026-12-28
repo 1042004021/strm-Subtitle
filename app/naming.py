@@ -457,8 +457,10 @@ _EP_CN_RE = re.compile(r"第\s*([0-9一二三四五六七八九十百]{1,4})\s*[
 _EP_BARE_RE = re.compile(r"^\d{1,4}$")
 # 独立的 EP02 / E02 token（前面不能紧跟字母数字，避免把 Se7en 之类误判为集数）
 _EP_TOKEN_RE = re.compile(r"(?i)(?<![a-z0-9])(?:episode|ep|e)[ ._-]?(\d{1,4})(?![0-9])")
-# 方括号/书名号包住的集数：如 [01]、【02】、[03v2]
-_EP_BRACKET_RE = re.compile(r"[\[【]\s*(\d{1,4})(?:\s*[vV]\d+)?\s*[\]】]")
+# 方括号/书名号包住的集数：如 [01]、【02】、[03v2]、[12-13]（合集按首集号）
+_EP_BRACKET_RE = re.compile(r"[\[【]\s*(\d{1,4})(?:\s*[vV]\d+)?(?:\s*[-–—~～]\s*\d{1,4})?\s*[\]】]")
+# 压制组方括号 hash（如 [E2408BC6]），不能把其中的 E2408 当集数
+_BRACKET_HASH_RE = re.compile(r"\[[0-9A-Fa-f]{6,12}\]")
 # 半集/特别篇编号，如 08.5.strm、13.5.strm、假面骑士零一 35.5 新创华版.strm
 _EP_HALF_RE = re.compile(r"(?<![0-9A-Za-z])(\d{1,4})\.5(?![0-9])")
 # 文件名中的独立数字（前后不是字母/数字/中文），如 "Kamen Rider Black 01 (BD)"
@@ -647,6 +649,8 @@ def parse_media_filename(path: str) -> ParsedMedia:
     """仅根据文件路径/文件名推断影片信息（无 Emby 元数据时的兜底）。"""
     p = Path(path)
     stem = p.stem
+    # 方括号 hash 可能含 E+数字（如 [E2408BC6]），先剔除再解析集数，避免把 hash 当集号
+    parse_stem = _BRACKET_HASH_RE.sub("", stem)
     parent = p.parent.name
     grand = p.parent.parent.name
     tv_context = _is_tv_context(path)
@@ -658,7 +662,7 @@ def parse_media_filename(path: str) -> ParsedMedia:
     m = None
     pat = None
     for pat in (_EP_SE_RE, _EP_X_RE, _EP_CN_BOTH_RE):
-        m = pat.search(stem)
+        m = pat.search(parse_stem)
         if m:
             break
     if m:
@@ -668,17 +672,17 @@ def parse_media_filename(path: str) -> ParsedMedia:
         else:
             season = int(m.group(1))
             episode = int(m.group(2))
-        prefix = stem[:m.start()]
+        prefix = parse_stem[:m.start()]
     else:
-        cm = _EP_CN_RE.search(stem)
+        cm = _EP_CN_RE.search(parse_stem)
         if cm:
             episode = _cn_to_int(cm.group(1))
-            prefix = stem[:cm.start()]
+            prefix = parse_stem[:cm.start()]
         else:
-            em = _EP_TOKEN_RE.search(stem)
+            em = _EP_TOKEN_RE.search(parse_stem)
             if em:
                 episode = int(em.group(1))
-                prefix = stem[:em.start()]
+                prefix = parse_stem[:em.start()]
 
     parent_season = _season_from_dir(parent)
     # 剧集目录下的常见非标准命名：
@@ -686,44 +690,44 @@ def parse_media_filename(path: str) -> ParsedMedia:
     #   Kamen Rider Black 01 (BD).strm / 假面骑士零一 01 新创华版.strm
     #   01.strm / 08.5.strm
     if episode is None and (tv_context or parent_season is not None):
-        for bm in _EP_BRACKET_RE.finditer(stem):
+        for bm in _EP_BRACKET_RE.finditer(parse_stem):
             num = int(bm.group(1))
             if _is_episode_number(num, allow_four_digit=True):
                 episode = num
-                prefix = stem[:bm.start()]
+                prefix = parse_stem[:bm.start()]
                 break
         if episode is None:
-            half_m = _EP_HALF_RE.search(stem)
+            half_m = _EP_HALF_RE.search(parse_stem)
             if half_m and _is_episode_number(int(half_m.group(1)), allow_four_digit=True):
                 episode = int(half_m.group(1))
-                prefix = stem[:half_m.start()]
-        if episode is None and _EP_BARE_RE.match(stem):
-            num = int(stem)
+                prefix = parse_stem[:half_m.start()]
+        if episode is None and _EP_BARE_RE.match(parse_stem):
+            num = int(parse_stem)
             if _is_episode_number(num, allow_four_digit=True):
                 episode = num
                 prefix = ""
-        if episode is None and not _SPECIAL_MARKERS_RE.search(stem):
+        if episode is None and not _SPECIAL_MARKERS_RE.search(parse_stem):
             # 排除剧名目录里的数字（如 "假面骑士 555 (2003)" 中的 555）
             show_dir = parent if parent_season is None else grand
             show_nums = {int(x) for x in re.findall(r"\d+", show_dir)}
             candidates: list[tuple[int, re.Match]] = []
-            for sm in _EP_STANDALONE_RE.finditer(stem):
+            for sm in _EP_STANDALONE_RE.finditer(parse_stem):
                 num = int(sm.group(1))
                 if num in show_nums or not _is_episode_number(num, allow_four_digit=True):
                     continue
-                before = stem[sm.start() - 1] if sm.start() > 0 else ""
-                after = stem[sm.end()] if sm.end() < len(stem) else ""
+                before = parse_stem[sm.start() - 1] if sm.start() > 0 else ""
+                after = parse_stem[sm.end()] if sm.end() < len(parse_stem) else ""
                 if (before and before in _NUMBER_RANGE_NEIGHBORS) or (after and after in _NUMBER_RANGE_NEIGHBORS):
                     continue
                 # 排除 5.1 这类版本号/声道号
-                if (before == "." and sm.start() >= 2 and stem[sm.start() - 2].isdigit()) or (
-                    after == "." and sm.end() + 1 < len(stem) and stem[sm.end() + 1].isdigit()
+                if (before == "." and sm.start() >= 2 and parse_stem[sm.start() - 2].isdigit()) or (
+                    after == "." and sm.end() + 1 < len(parse_stem) and parse_stem[sm.end() + 1].isdigit()
                 ):
                     continue
                 candidates.append((num, sm))
             if candidates:
                 episode, sm = candidates[-1]
-                prefix = stem[:sm.start()]
+                prefix = parse_stem[:sm.start()]
 
     if episode is not None:
         if season is None:

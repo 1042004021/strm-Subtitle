@@ -139,7 +139,7 @@
 |------|----------|----------|----------|
 | 修改 | app/subtitles.py | `_decode_to_utf8`、`_decode_utf16_without_bom`、`detect_subtitle_format`、`prepare_subtitle_ex`、`prepare_subtitle` | UTF-16 无 BOM/损坏前缀兼容、尾部 NUL 填充清理、单连字符 SRT 时间轴规范化、按实际内容识别格式并返回实际扩展名 |
 | 修改 | app/models.py | `MediaItem.title_aliases` | 保存本地路径解析出的片名别名 |
-| 修改 | app/naming.py | `prefer_local_episode` | 判断本地季/集是否应覆盖异常的 Emby 季/集 |
+| 修改 | app/naming.py | `_EP_BRACKET_RE`、`_BRACKET_HASH_RE`、`parse_media_filename`、`prefer_local_episode` | 剔除压制组方括号 hash、支持合集集号，并判断本地季/集是否应覆盖异常的 Emby 季/集 |
 | 修改 | app/engine.py | `SyncEngine._fill_missing`、`_snapshot_media`、`_save_subtitle`、`_process_missing` | 校正 Emby 元数据并补充别名、快照写入 domestic、按实际扩展名保存、活跃源无结果/失败正常落库 |
 | 修改 | app/providers/xunlei.py | `_title_match`、`_TITLE_TOKEN_RE`、`_build_candidates` | 支持别名与日文假名 token 的标题校验，减少本地化片名候选误拒 |
 | 修改 | app/manual.py | `media_item_from_row`、`download_candidate`、`upload_subtitle` | 手动操作复用元数据校正，并按实际字幕扩展名保存 |
@@ -149,7 +149,7 @@
 | 修改 | app/main.py | 常驻模式启动阶段 | 启动 Web 前初始化/迁移状态库结构 |
 | 测试 | tests/test_subtitles.py | `TestPrepareSubtitle` | 覆盖 ASS 误标 SRT、尾部 NUL、UTF-16 无 BOM、单连字符时间轴 |
 | 测试 | tests/test_xunlei.py | `TestQueries.test_title_match` | 覆盖本地化标题别名与日文假名 token 校验 |
-| 测试 | tests/test_naming.py | `TestFilenameParsing.test_prefer_local_episode_fixes_emby_misparse` | 覆盖 Emby 年份/hash 季集误解析校正 |
+| 测试 | tests/test_naming.py | `TestFilenameParsing.test_episodes`、`test_prefer_local_episode_fixes_emby_misparse` | 覆盖 hash 以 E 开头、合集 `[12-13]` 解析，以及 Emby 年份/hash 季集误解析校正（含 BUG-Task01-001 回归） |
 | 测试 | tests/test_engine.py | `TestEngineModes`、`TestAutoSkipDomestic` | 覆盖实际扩展名保存、元数据校正别名、domestic 快照 |
 | 测试 | tests/test_web.py | `TestLibraryData.test_skipped_not_counted_in_missing_summary_and_filter` | 覆盖手动跳过/国内跳过不计入缺失统计与筛选 |
 | 测试 | tests/test_assrt_freeze.py | `TestFreezeInEngineAndManual` | 同步更新备用源冻结时活跃源 no_result/failed 落库断言 |
@@ -167,6 +167,7 @@
 | 项目 | 结果 | 说明 |
 |------|------|------|
 | 自动化测试 | 通过 | `python3 -m unittest discover -s tests -t .`：189 tests OK（skipped=2） |
+| 缺陷回归（BUG-Task01-001） | 通过 | 压制组 hash `[E2408BC6]`、`[E4C9DA81]`、合集 `[12-13]` 本地解析修正；容器更新后刷新媒体库快照，`bad_rows=0`，Wizard `(1,21)`、辉夜合集 `(3,12)` 不再被本地解析覆盖 |
 | 构建与静态检查 | 通过 | Docker 镜像重新构建成功（最新镜像 `069a5ab1308a`）并以 `--user 0:0` 重建容器部署；旧库 `media.domestic` 自动迁移成功 |
 | 线上运行验证 | 通过 | 部署后一轮同步完成：媒体库汇总 `total=29076, missing=2731, have=20432, skipped=5913`（三项合计=29076），缺失统计已排除手动/国内跳过；`/api/status` 响应约 0.2s；已补下 `假如…？` 8 集、`奥斯曼帝国的崛起` 4 集、`破晓`、`某科学的超电磁炮 S02E07`（ASS 误标 + 尾部 NUL）、`Who Is America? S01E06`（单连字符时间轴）等字幕 |
 | 已知风险或待验收项 | 待观察 | 魔神英雄传 3 个 Specila 条目（S00E03/04/05）的源字幕内部存在大量损坏替换字符/NUL，继续按无效字幕失败（S00E02 已通过 UTF-16 兼容解码成功）；足球小将、纸钞屋等源站无可用中文字幕的条目仍为无结果；Emby 标题/季集修复依赖本地路径解析规则，若后续出现特殊编号需按新样本补充规则 |
