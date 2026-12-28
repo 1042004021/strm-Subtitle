@@ -12,6 +12,7 @@ from app.naming import (
     missing_target_languages,
     target_language_satisfied,
     is_meaningful_name,
+    is_whitelisted_media,
     normalize_emby_stream_language,
     normalize_existing_language,
     normalize_target_language,
@@ -146,6 +147,8 @@ class TestFilenameParsing(unittest.TestCase):
             ("/media/movies/电影/盗梦空间 (2010)/movie.mkv", ("盗梦空间", 2010)),
             ("/media/movies/电影/流浪地球.mkv", ("流浪地球", None)),
             ("/media/movies/Ocean's Eleven (2001)/Ocean's Eleven.mkv", ("Ocean's Eleven", 2001)),
+            ("/media/movies/Rocky (1976)/Rocky 2.mkv", ("Rocky", 1976)),
+            ("/media/movies/Film (2020)/[01] Film.mkv", ("Film", 2020)),
         ]
         for path, (title, year) in cases:
             with self.subTest(path=path):
@@ -171,6 +174,16 @@ class TestFilenameParsing(unittest.TestCase):
             ("/media/tv/Show (2020) - S01E01.strm", ("Show", 1, 1)),
             ("/media/tv/The.Office.US.S02E01.mkv", ("The Office US", 2, 1)),
             ("/media/tv/Some.Show/Season 1/Some.Show.1x02.mkv", ("Some Show", 1, 2)),
+            ("/media/Anime/名侦探柯南 (1996)/S01.国语/S01E772.国语.strm", ("名侦探柯南", 1, 772)),
+            ("/media/tv/Show (2020)/Season 1 国语/S01E02.mkv", ("Show", 1, 2)),
+            ("/media/tv/庆余年/第1季 国语/第05集.strm", ("庆余年", 1, 5)),
+            ("/strm/TV/假面骑士 555 (2003)/[DBD-Raws][假面骑士555][01][1080P][BDRip].strm", ("假面骑士 555", 1, 1)),
+            ("/strm/TV/假面骑士 BLACK (1987)/Kamen Rider Black 01 (BD).strm", ("假面骑士 BLACK", 1, 1)),
+            ("/strm/TV/假面骑士 V3 (1973)/Season 01/V3 22 BD.strm", ("假面骑士 V3", 1, 22)),
+            ("/strm/TV/假面骑士 Saber 圣刃 (2020)/Season 01/08.5.strm", ("假面骑士 Saber 圣刃", 1, 8)),
+            ("/strm/TV/相爱穿梭千年 (2015)/01.strm", ("相爱穿梭千年", 1, 1)),
+            ("/strm/Anime/JOJO的奇妙冒险 (2012) {tmdb-45790}/Season 01/[Kamigami] JoJo's Bizarre Adventure - 01 [BD x264 1920×1080 FLAC].strm", ("JOJO的奇妙冒险", 1, 1)),
+            ("/strm/Anime/名侦探柯南 (1996)/S01_国语/S01E1000_国语.strm", ("名侦探柯南", 1, 1000)),
         ]
         for path, (title, season, ep) in cases:
             with self.subTest(path=path):
@@ -206,6 +219,8 @@ class TestFilenameParsing(unittest.TestCase):
         self.assertFalse(is_meaningful_name("E02.1080p"))
         self.assertFalse(is_meaningful_name("movie"))
         self.assertFalse(is_meaningful_name("Show.S01E02.1080p"[:0]))
+        self.assertFalse(is_meaningful_name("S01E772.国语"))
+        self.assertFalse(is_meaningful_name("S01E02.粤语.中字"))
 
     def test_title_similarity(self):
         self.assertEqual(title_similarity("Breaking Bad", "Breaking.Bad"), 1.0)
@@ -213,6 +228,14 @@ class TestFilenameParsing(unittest.TestCase):
         self.assertGreater(title_similarity("The Wandering Earth", "Wandering Earth 2019"), 0.7)
         self.assertLess(title_similarity("Inception", "Interstellar"), 0.5)
         self.assertEqual(title_similarity("", "x"), 0.0)
+
+    def test_skip_whitelist_matching(self):
+        patterns = ["国语", "/strm/TV/假面骑士 Saber 圣刃 (2020)", "Some Show"]
+        self.assertFalse(is_whitelisted_media([], path="/strm/TV/其它 (2020)/01.strm", title="其它"))
+        self.assertTrue(is_whitelisted_media(patterns, path="/strm/Anime/名侦探柯南 (1996)/S01.国语/S01E772.国语.strm", title="名侦探柯南"))
+        self.assertTrue(is_whitelisted_media(patterns, path="/strm/TV/假面骑士 Saber 圣刃 (2020)/Season 01/01.strm", title="假面骑士 Saber 圣刃"))
+        self.assertTrue(is_whitelisted_media(patterns, path="/strm/TV/Other/Season 1/01.strm", title="some show"))
+        self.assertFalse(is_whitelisted_media(patterns, path="/strm/TV/另一个剧 (2020)/01.strm", title="另一个剧"))
 
 
 class TestSidecarDetection(unittest.TestCase):

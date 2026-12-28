@@ -322,6 +322,43 @@ class TestLibraryData(WebCase):
         self.assertEqual(data["runs"][0]["emby_items"], 0)
         self.assertEqual(data["config"]["emby_path_mapping"], [])
 
+    def test_library_card_skip_toggle(self):
+        base = self.srv.url + "/api/library"
+        code, _, data = get_json(base + "?status=all&kind=episode")
+        self.assertEqual(code, 200)
+        show = next(it for it in data["items"] if it["title"] == "Show")
+        self.assertFalse(show["skipped"])
+        card_id = show["card_id"]
+
+        code, resp = post_json(self.srv.url + "/api/library/skip", {"card_id": card_id, "skip": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        self.assertTrue(resp["skipped"])
+        self.assertEqual(resp["rule"], str(self.media / "tv/Show"))
+        code, _, data = get_json(base + "?status=all&kind=episode")
+        show = next(it for it in data["items"] if it["card_id"] == card_id)
+        self.assertTrue(show["skipped"])
+        self.assertTrue(show["episodes"][0]["skipped"])
+        code, _, settings = get_json(self.srv.url + "/api/settings")
+        self.assertIn(str(self.media / "tv/Show"), settings["settings"]["subtitle_skip_whitelist"])
+        code, _, detail = get_json(self.srv.url + "/api/item?path=" + urllib.request.quote(str(self.pe1)))
+        self.assertEqual(code, 200)
+        self.assertTrue(detail["item"]["skipped"])
+
+        code, resp = post_json(self.srv.url + "/api/library/skip", {"card_id": card_id, "skip": False})
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        self.assertFalse(resp["skipped"])
+        code, _, data = get_json(base + "?status=all&kind=episode")
+        show = next(it for it in data["items"] if it["card_id"] == card_id)
+        self.assertFalse(show["skipped"])
+
+        # 电影卡片：写入完整文件路径规则
+        code, resp = post_json(self.srv.url + "/api/library/skip", {"card_id": str(self.pa), "skip": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["rule"], str(self.pa))
+
     def test_poster_endpoint(self):
         # 电影同目录 poster.jpg
         code, hdrs, body = http_get(self.srv.url + "/api/poster?path=" + urllib.request.quote(str(self.pa)))

@@ -37,6 +37,8 @@ class TestSettingsStore(unittest.TestCase):
             "emby_refresh_batch": 25,
             "media_paths": ["/strm", "/mnt/media"],
             "skip_sample_files": False,
+            "subtitle_skip_whitelist": ["国语", "/strm/TV/假面骑士"],
+            "auto_skip_domestic": True,
             "watch_enabled": True,
             "watch_interval_seconds": 20,
             "subtitle_langs": "zh-cn, zh-tw, en",
@@ -85,6 +87,8 @@ class TestSettingsStore(unittest.TestCase):
         self.assertEqual(pub["backup_provider"], "xunlei")
         self.assertEqual(pub["subtitle_langs"], ["zh-cn", "zh-tw", "en"])
         self.assertEqual(pub["media_paths"], ["/strm", "/mnt/media"])
+        self.assertEqual(pub["subtitle_skip_whitelist"], ["国语", "/strm/TV/假面骑士"])
+        self.assertTrue(pub["auto_skip_domestic"])
         self.assertEqual(pub["emby_libraries"], ["Movies", "TV", "Anime"])
         self.assertEqual(pub["emby_path_mapping"], ["/emby-strm=/strm", "D:\\Media=/media"])
         self.assertEqual(pub["emby_url"], "http://emby.local:8096")
@@ -108,6 +112,8 @@ class TestSettingsStore(unittest.TestCase):
         self.assertEqual(cfg.retry_no_result_hours, 12.5)
         self.assertAlmostEqual(cfg.duration_tolerance, 0.05)
         self.assertFalse(cfg.skip_sample_files)
+        self.assertEqual(cfg.subtitle_skip_whitelist, ["国语", "/strm/TV/假面骑士"])
+        self.assertTrue(cfg.auto_skip_domestic)
         self.assertTrue(cfg.ignore_unlabeled_subtitles)
         self.assertEqual(cfg.watch_interval_seconds, 20)
         # 启动引导字段不被页面覆盖
@@ -125,6 +131,7 @@ class TestSettingsStore(unittest.TestCase):
         self.assertEqual(c2.assrt_token, "assrt-secret-token")
         self.assertEqual(c2.media_paths, ["/strm", "/mnt/media"])
         self.assertEqual(c2.subtitle_langs, ["zh-cn", "zh-tw", "en"])
+        self.assertEqual(c2.subtitle_skip_whitelist, ["国语", "/strm/TV/假面骑士"])
         self.assertTrue(store2.public()["settings"]["configured"])
 
     def test_secret_keep_clear_and_provider_dedupe(self):

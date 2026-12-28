@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -944,6 +945,94 @@ class TestEmbyClient(EngineCase):
         self.assertEqual(items[0].emby_existing, {"en", "zh-tw"})
         self.assertTrue(items[0].emby_unlabeled)
         self.assertEqual(items[0].duration_ms, 6000_000)
+
+
+class TestSkipWhitelist(EngineCase):
+    def test_whitelisted_media_skipped_from_sync_and_snapshot(self):
+        write_file(self.media / "TV/假面骑士 Saber 圣刃 (2020)/Season 01/01.strm", "http://example.invalid/1.mkv")
+        write_file(self.media / "TV/别的剧 (2020)/Season 01/01.strm", "http://example.invalid/2.mkv")
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": []}
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        cfg = self.make_cfg(
+            MEDIA_PATHS=str(self.media),
+            SUBTITLE_PROVIDERS="xunlei",
+            SUBTITLE_SKIP_WHITELIST="假面骑士",
+            XUNLEI_API_URL=xl.url + "/oracle/subtitle",
+        )
+        cfg.validate()
+        http = http_client()
+        providers = [XunleiProvider(http, LOG, api_url=cfg.xunlei_api_url, duration_tolerance=cfg.duration_tolerance)]
+        st = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, providers, None, st).run()
+
+        self.assertEqual(stats.scanned_items, 2)
+        self.assertEqual(stats.skipped_whitelist, 1)
+        self.assertEqual(stats.missing_items, 1)
+        con = sqlite3.connect(cfg.db_path)
+        rows = list(con.execute("SELECT path, missing_langs FROM media ORDER BY path"))
+        attempt_rows = list(con.execute("SELECT media_path FROM attempts"))
+        con.close()
+        st.close()
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(any("假面骑士" in r[0] for r in rows))
+        self.assertTrue(any("别的剧" in r[0] for r in rows))
+        self.assertFalse(any("假面骑士" in r[0] for r in attempt_rows))
+        self.assertFalse((self.media / "TV/假面骑士 Saber 圣刃 (2020)/Season 01/01.zh-CN.srt").exists())
+
+
+class TestAutoSkipDomestic(EngineCase):
+    def test_domestic_movie_and_series_skipped(self):
+        # 国内剧：tvshow.nfo 中文原名
+        cn_show = self.media / "TV" / "山河令 (2021)"
+        write_file(cn_show / "Season 01" / "01.strm", "http://example.invalid/1")
+        write_file(cn_show / "tvshow.nfo", "<tvshow><title>山河令</title><originaltitle>山河令</originaltitle></tvshow>")
+        # 美剧：英文原名
+        us_show = self.media / "TV" / "生活大爆炸 (2007)"
+        write_file(us_show / "Season 01" / "01.strm", "http://example.invalid/2")
+        write_file(us_show / "tvshow.nfo", "<tvshow><title>生活大爆炸</title><originaltitle>The Big Bang Theory</originaltitle></tvshow>")
+        # 国内电影：country=China
+        cn_movie = self.media / "Movies" / "流浪地球 (2019)"
+        write_file(cn_movie / "流浪地球 (2019).strm", "http://example.invalid/3")
+        write_file(cn_movie / "流浪地球 (2019).nfo", "<movie><title>流浪地球</title><country>China</country></movie>")
+        # 美国电影：country=United States
+        us_movie = self.media / "Movies" / "Arrival (2016)"
+        write_file(us_movie / "Arrival (2016).strm", "http://example.invalid/4")
+        write_file(us_movie / "Arrival (2016).nfo", "<movie><title>Arrival</title><country>United States</country></movie>")
+
+        def xl_handler(req):
+            if req["path"] == "/oracle/subtitle":
+                return 200, {}, {"code": 0, "data": []}
+            return 404, {}, "not found"
+
+        xl = self.add_server(xl_handler)
+        cfg = self.make_cfg(
+            MEDIA_PATHS=str(self.media),
+            SUBTITLE_PROVIDERS="xunlei",
+            AUTO_SKIP_DOMESTIC="true",
+            XUNLEI_API_URL=xl.url + "/oracle/subtitle",
+        )
+        cfg.validate()
+        http = http_client()
+        providers = [XunleiProvider(http, LOG, api_url=cfg.xunlei_api_url, duration_tolerance=cfg.duration_tolerance)]
+        st = State(cfg.db_path).init()
+        stats = self.make_engine(cfg, providers, None, st).run()
+
+        self.assertEqual(stats.scanned_items, 4)
+        self.assertEqual(stats.skipped_domestic, 2)
+        self.assertEqual(stats.missing_items, 2)
+        con = sqlite3.connect(cfg.db_path)
+        attempts = [r[0] for r in con.execute("SELECT media_path FROM attempts")]
+        con.close()
+        st.close()
+        self.assertFalse(any("山河令" in p for p in attempts))
+        self.assertFalse(any("流浪地球" in p for p in attempts))
+        self.assertTrue(any("生活大爆炸" in p for p in attempts))
+        self.assertTrue(any("Arrival" in p for p in attempts))
 
 
 class TestLimeCompat(EngineCase):

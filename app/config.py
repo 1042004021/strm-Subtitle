@@ -85,6 +85,10 @@ class Config:
     # ---- 媒体扫描 ----
     media_paths: list[str] = field(default_factory=list)
     skip_sample_files: bool = True
+    # 跳过字幕白名单：片名关键词或路径片段，命中的媒体不参与搜索/下载
+    subtitle_skip_whitelist: list[str] = field(default_factory=list)
+    # 国内剧集/电影自动跳过字幕下载（按 NFO 国家 / 中文原名判断）
+    auto_skip_domestic: bool = False
     # ---- 字幕规则 ----
     subtitle_langs: list[str] = field(default_factory=lambda: ["zh-cn", "zh-tw"])
     subtitle_providers: list[str] = field(default_factory=lambda: ["xunlei"])
@@ -129,6 +133,8 @@ class Config:
 
         cfg.media_paths = _split_multi(_env_str(env, "MEDIA_PATHS"))
         cfg.skip_sample_files = _env_bool(env, "SKIP_SAMPLE_FILES", True)
+        cfg.subtitle_skip_whitelist = _split_multi(_env_str(env, "SUBTITLE_SKIP_WHITELIST"))
+        cfg.auto_skip_domestic = _env_bool(env, "AUTO_SKIP_DOMESTIC", False)
 
         raw_langs = _env_str(env, "SUBTITLE_LANGS", "zh-cn,zh-tw")
         try:

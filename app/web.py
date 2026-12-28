@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__, manual
 from .config import Config
 from .models import ConfigError, RunStats
-from .naming import SUBTITLE_EXTENSIONS
+from .naming import SUBTITLE_EXTENSIONS, _season_from_dir, is_whitelisted_media
 from .settings import SettingsStore, public_settings
 
 _WEBUI_PATH = Path(__file__).with_name("webui.html")
@@ -295,15 +295,22 @@ def _attempt_state(missing: list[str], attempts: dict[str, dict[str, Any]]) -> t
     return "pending", last
 
 
-def _media_brief(row: sqlite3.Row, attempts: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _media_brief(row: sqlite3.Row, attempts: dict[str, dict[str, Any]], skip_patterns: Any = None) -> dict[str, Any]:
     existing = _split_csv(row["existing_langs"])
     missing = _split_csv(row["missing_langs"])
     state, last = _attempt_state(missing, attempts)
+    skipped = is_whitelisted_media(
+        skip_patterns or [],
+        path=row["path"],
+        title=row["title"],
+        original_title=row["original_title"] or "",
+    )
     return {
         "path": row["path"], "kind": row["kind"], "title": row["title"],
         "original_title": row["original_title"], "year": row["year"],
         "season": row["season"], "episode": row["episode"],
         "existing": existing, "missing": missing, "unlabeled": bool(row["unlabeled"]),
+        "skipped": skipped,
         "updated_at": row["updated_at"], "attempt_state": state, "last_attempt_at": last,
     }
 
@@ -361,6 +368,7 @@ def _series_card(key: str, episodes: list[dict[str, Any]]) -> dict[str, Any]:
     years = [int(ep["year"]) for ep in episodes if ep.get("year") is not None]
     year = min(years) if years else None
     missing_eps = sum(1 for ep in episodes if ep["missing"])
+    skipped_eps = sum(1 for ep in episodes if ep.get("skipped"))
     return {
         "card_id": "series:" + key,
         "kind": "series",
@@ -381,6 +389,8 @@ def _series_card(key: str, episodes: list[dict[str, Any]]) -> dict[str, Any]:
         "missing_by_lang": missing_by_lang,
         "existing_by_lang": existing_by_lang,
         "unlabeled": any(bool(ep.get("unlabeled")) for ep in episodes),
+        "skipped": skipped_eps == len(episodes),
+        "skipped_episodes": skipped_eps,
         "updated_at": updated_at,
         "attempt_state": state,
         "last_attempt_at": last_attempt,
@@ -416,7 +426,7 @@ def _card_matches(card: dict[str, Any], *, q: str, status: str, kind: str, lang:
 
 def _read_library(
     db_path: str, *, q: str = "", status: str = "missing", kind: str = "", lang: str = "",
-    limit: int = 20, offset: int = 0,
+    limit: int = 20, offset: int = 0, skip_patterns: Any = None,
 ) -> dict[str, Any]:
     """媒体库卡片数据：电影独立成卡；剧集按「剧名 + 年份」聚合为一张卡片。
 
@@ -441,7 +451,7 @@ def _read_library(
         movies: list[dict[str, Any]] = []
         series: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
-            brief = _media_brief(r, attempts_map.get(r["path"], {}))
+            brief = _media_brief(r, attempts_map.get(r["path"], {}), skip_patterns)
             if r["kind"] == "episode":
                 series.setdefault(_series_key(brief["title"]), []).append(brief)
             else:
@@ -477,7 +487,62 @@ def _read_library(
     return _db_read(db_path, fn) or {"total": 0, "media_total": 0, "items": []}
 
 
-def _read_item_detail(db_path: str, media_path: str) -> Optional[dict[str, Any]]:
+def _card_whitelist_members(db_path: str, card_id: str) -> list[dict[str, Any]]:
+    """按卡片 ID 取成员媒体（电影=该路径；剧集=同剧名分组全部集数）用于操作跳过名单。"""
+    def fn(con: sqlite3.Connection) -> list[dict[str, Any]]:
+        if card_id.startswith("series:"):
+            key = card_id[len("series:"):]
+            rows = con.execute(
+                "SELECT path, title, original_title FROM media WHERE kind='episode'"
+            ).fetchall()
+            return [dict(r) for r in rows if _series_key(r["title"]) == key]
+        row = con.execute(
+            "SELECT path, title, original_title FROM media WHERE path=?", (card_id,)
+        ).fetchone()
+        return [dict(row)] if row is not None else []
+
+    return _db_read(db_path, fn) or []
+
+
+def _card_skip_rule(card_id: str, members: list[dict[str, Any]], media_paths: list[str]) -> str:
+    """计算卡片对应的跳过规则：电影用完整路径，剧集用剧集根目录（或片名兜底）。"""
+    if not members:
+        return ""
+    if not card_id.startswith("series:"):
+        return str(members[0]["path"])
+    dirs = [os.path.dirname(str(m.get("path") or "")) for m in members if m.get("path")]
+    common = ""
+    try:
+        if dirs:
+            common = os.path.commonpath(dirs)
+    except (ValueError, OSError):
+        common = ""
+    media_roots = {os.path.normpath(os.path.abspath(p)) for p in (media_paths or [])}
+    if common:
+        # 若集数都在同一季目录（Season 1 / S01 / 第1季 等），规则提到剧集根目录以跳过整部剧
+        base_name = os.path.basename(common.rstrip(os.sep))
+        if base_name and _season_from_dir(base_name) is not None:
+            parent = os.path.dirname(common.rstrip(os.sep))
+            if parent and parent != common:
+                common = parent
+    if common and common not in ("/", "") and os.path.normpath(os.path.abspath(common)) not in media_roots:
+        return common
+    return str(members[0].get("title") or "")
+
+
+def _card_all_skipped(members: list[dict[str, Any]], patterns: list[str]) -> bool:
+    return bool(members) and all(
+        is_whitelisted_media(
+            patterns,
+            path=str(m.get("path") or ""),
+            title=str(m.get("title") or ""),
+            original_title=str(m.get("original_title") or ""),
+        )
+        for m in members
+    )
+
+
+def _read_item_detail(db_path: str, media_path: str, skip_patterns: Any = None) -> Optional[dict[str, Any]]:
     def fn(con: sqlite3.Connection) -> Optional[dict[str, Any]]:
         row = con.execute("SELECT * FROM media WHERE path=?", (media_path,)).fetchone()
         if row is None:
@@ -494,7 +559,7 @@ def _read_item_detail(db_path: str, media_path: str) -> Optional[dict[str, Any]]
             (media_path,),
         ).fetchall()
         return {
-            "item": _media_brief(row, attempts),
+            "item": _media_brief(row, attempts, skip_patterns),
             "attempts": [dict(r) for r in detail_attempts],
             "downloads": [dict(r) for r in downloads],
         }
@@ -812,13 +877,14 @@ def make_handler(store: SettingsStore, status: Optional[LiveStatus], logger: log
                     result = _read_library(
                         cfg.db_path, q=p("q"), status=p("status", "missing"), kind=p("kind"), lang=p("lang"),
                         limit=as_int("limit", 20, 1, _MAX_LIMIT), offset=as_int("offset", 0, 0, 10**9),
+                        skip_patterns=cfg.subtitle_skip_whitelist,
                     )
                     result["summary"] = _library_summary(cfg.db_path)
                     self._json(result)
                     return
                 if path == "/api/item":
                     media_path = p("path")
-                    detail = _read_item_detail(cfg.db_path, media_path)
+                    detail = _read_item_detail(cfg.db_path, media_path, cfg.subtitle_skip_whitelist)
                     if detail is None:
                         self._json({"error": "not found", "message": "媒体条目不存在"}, 404)
                         return
@@ -856,6 +922,44 @@ def make_handler(store: SettingsStore, status: Optional[LiveStatus], logger: log
                         status.trigger_event.set()  # 唤醒常驻循环：用新配置立即同步（并重启监听）
                     logger.info("设置已通过页面保存并立即生效")
                     self._json({"ok": True, "message": "设置已保存并立即生效，已触发同步", "settings": saved})
+                    return
+                if path == "/api/library/skip":
+                    body = self._read_json()
+                    if body is None:
+                        self._json({"ok": False, "message": "请求体不是有效 JSON"}, 400)
+                        return
+                    card_id = str(body.get("card_id") or "").strip()
+                    want_skip = bool(body.get("skip"))
+                    if not card_id:
+                        self._json({"ok": False, "message": "缺少 card_id"}, 400)
+                        return
+                    with op_lock:
+                        cur = store.get()
+                        members = _card_whitelist_members(cur.db_path, card_id)
+                        if not members:
+                            self._json({"ok": False, "message": "媒体条目不存在或已被移除"}, 404)
+                            return
+                        rule = _card_skip_rule(card_id, members, cur.media_paths)
+                        patterns = list(cur.subtitle_skip_whitelist or [])
+                        if want_skip:
+                            if rule and rule not in patterns:
+                                patterns.append(rule)
+                        else:
+                            patterns = [x for x in patterns if x != rule]
+                        try:
+                            saved = store.update({"subtitle_skip_whitelist": patterns})
+                        except ConfigError as e:
+                            self._json({"ok": False, "message": str(e)})
+                            return
+                        still_skipped = _card_all_skipped(members, patterns)
+                        if want_skip:
+                            msg = "已设置跳过字幕搜索（下次同步生效）"
+                        elif still_skipped:
+                            msg = "已移除卡片规则，但仍被设置页名单中的其它关键词命中"
+                        else:
+                            msg = "已恢复字幕搜索"
+                        logger.info("媒体库卡片(%s) %s，规则: %s", card_id, "加入跳过名单" if want_skip else "移出跳过名单", rule)
+                    self._json({"ok": True, "skipped": still_skipped, "rule": rule, "message": msg, "settings": saved})
                     return
                 if path == "/api/settings/test":
                     body = self._read_json()

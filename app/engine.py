@@ -30,10 +30,12 @@ from .naming import (
     detect_sidecar_subtitles,
     find_sidecar_file_for_language,
     is_chinese_target,
+    is_whitelisted_media,
     missing_target_languages,
     parse_media_filename,
     subtitle_output_path,
 )
+from .nfo import is_domestic_media
 from .providers.base import SubtitleProvider
 from .state import State
 from .subtitles import prepare_subtitle, resolve_ext
@@ -63,6 +65,7 @@ class SyncEngine:
         self.status = status
         self._disabled: set[str] = set()
         self._dir_cache: dict[str, list[str]] = {}
+        self._domestic_cache: dict[str, bool] = {}
         self._pending_refresh = 0  # 上次刷新 Emby 之后新增的字幕数
 
     # ------------------------------------------------------------------
@@ -81,6 +84,7 @@ class SyncEngine:
         stats = RunStats()
         self._disabled.clear()
         self._dir_cache.clear()
+        self._domestic_cache.clear()
         self._pending_refresh = 0
         if self.status is not None:
             self.status.begin_run([p.name for p in self.providers])
@@ -232,6 +236,7 @@ class SyncEngine:
                     self.logger.warning("... 共 %d 个 Emby 条目在本机找不到对应文件", len(missing_local))
             else:
                 self.logger.debug("Emby 中有 %d 个条目在本机找不到对应文件（已启用本地扫描模式，忽略）", len(missing_local))
+
         return items
 
     @staticmethod
@@ -328,6 +333,7 @@ class SyncEngine:
         stats = RunStats(scanned_items=1)
         self._disabled.clear()
         self._dir_cache.clear()
+        self._domestic_cache.clear()
         self._pending_refresh = 0
         self._disable_frozen_providers(stats)
         self._process_item(item, stats, ignore_retry=force)
@@ -340,6 +346,19 @@ class SyncEngine:
         if not item.title or (item.kind == "episode" and (item.season is None or item.episode is None)):
             stats.skipped_invalid += 1
             self.logger.debug("媒体元数据不完整，跳过: %s", item.path)
+            return
+        if is_whitelisted_media(
+            cfg.subtitle_skip_whitelist,
+            path=item.path,
+            title=item.title,
+            original_title=item.original_title or "",
+        ):
+            stats.skipped_whitelist += 1
+            self.logger.debug("命中跳过字幕名单，跳过搜索/下载: %s", item.path)
+            return
+        if cfg.auto_skip_domestic and is_domestic_media(item.path, item.kind, self._domestic_cache):
+            stats.skipped_domestic += 1
+            self.logger.debug("国内剧集/电影自动跳过字幕下载: %s", item.path)
             return
 
         existing, unlabeled, missing = self._analyze_item(item)

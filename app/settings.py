@@ -21,7 +21,7 @@ _SETTINGS_KEY = "config"
 # 可持久化到数据库并在页面编辑的字段；其余（db_path/web_host/web_port/web_enabled/run_once/dry_run/log_level）属于启动引导参数
 PERSISTED_FIELDS = (
     "emby_url", "emby_api_key", "emby_path_mapping", "emby_libraries", "emby_refresh", "emby_refresh_batch",
-    "media_paths", "skip_sample_files", "watch_enabled", "watch_interval_seconds",
+    "media_paths", "skip_sample_files", "subtitle_skip_whitelist", "auto_skip_domestic", "watch_enabled", "watch_interval_seconds",
     "subtitle_langs", "subtitle_providers", "max_subs_per_item", "ignore_unlabeled_subtitles",
     "retry_no_result_hours", "retry_failed_minutes", "duration_tolerance",
     "xunlei_api_url", "assrt_token", "assrt_api_base", "assrt_requests_per_minute",
@@ -213,12 +213,14 @@ def _build_config(base: Config, data: dict[str, Any]) -> Config:
             setattr(cfg, field, _split_lines(value, "emby_libraries"))
         elif field == "media_paths":
             setattr(cfg, field, _split_lines(value, "media_paths"))
+        elif field == "subtitle_skip_whitelist":
+            setattr(cfg, field, _split_lines(value, "subtitle_skip_whitelist"))
         elif field == "subtitle_langs":
             setattr(cfg, field, _as_languages(value))
         elif field == "subtitle_providers":
             raw = value if isinstance(value, (list, tuple)) else _split_lines(value, "subtitle_providers")
             setattr(cfg, field, [str(x).strip().lower() for x in raw if str(x).strip()])
-        elif field == "emby_refresh" or field == "skip_sample_files" or field == "watch_enabled" or field == "ignore_unlabeled_subtitles":
+        elif field == "emby_refresh" or field == "skip_sample_files" or field == "watch_enabled" or field == "ignore_unlabeled_subtitles" or field == "auto_skip_domestic":
             setattr(cfg, field, _as_bool(value, field))
         elif field in ("emby_refresh_batch", "watch_interval_seconds", "max_subs_per_item", "assrt_requests_per_minute", "scan_interval_minutes"):
             setattr(cfg, field, _as_int(value, field))
@@ -269,8 +271,12 @@ def _apply_payload(cur: Config, payload: dict[str, Any]) -> Config:
 
     if "media_paths" in payload:
         new.media_paths = _split_lines(payload["media_paths"], "媒体目录")
+    if "subtitle_skip_whitelist" in payload:
+        new.subtitle_skip_whitelist = _split_lines(payload["subtitle_skip_whitelist"], "跳过字幕白名单")
     if "skip_sample_files" in payload:
         new.skip_sample_files = _as_bool(payload["skip_sample_files"], "跳过 sample/花絮")
+    if "auto_skip_domestic" in payload:
+        new.auto_skip_domestic = _as_bool(payload["auto_skip_domestic"], "自动跳过国内剧集/电影")
     if "watch_enabled" in payload:
         new.watch_enabled = _as_bool(payload["watch_enabled"], "新片监听开关")
     if "watch_interval_seconds" in payload:
@@ -326,6 +332,8 @@ def public_settings(cfg: Config) -> dict[str, Any]:
         "emby_refresh_batch": cfg.emby_refresh_batch,
         "media_paths": list(cfg.media_paths),
         "skip_sample_files": cfg.skip_sample_files,
+        "subtitle_skip_whitelist": list(cfg.subtitle_skip_whitelist),
+        "auto_skip_domestic": cfg.auto_skip_domestic,
         "watch_enabled": cfg.watch_enabled,
         "watch_interval_seconds": cfg.watch_interval_seconds,
         "subtitle_langs": list(cfg.subtitle_langs),

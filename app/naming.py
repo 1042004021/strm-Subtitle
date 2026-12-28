@@ -411,6 +411,27 @@ def title_similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, na, nb).ratio()
 
 
+def is_whitelisted_media(patterns: Iterable[str], *, path: str = "", title: str = "", original_title: str = "") -> bool:
+    """判断媒体是否命中跳过字幕白名单（片名关键词或路径片段，不区分大小写，包含即命中）。"""
+    needles = [str(p or "").strip().casefold() for p in (patterns or [])]
+    needles = [n for n in needles if n]
+    if not needles:
+        return False
+    haystacks = [
+        str(path or "").casefold(),
+        str(path or "").replace("\\", "/").casefold(),
+        str(title or "").casefold(),
+        str(original_title or "").casefold(),
+        os.path.basename(str(path or "")).casefold(),
+    ]
+    for needle in needles:
+        variants = {needle, needle.replace("\\", "/")}
+        for variant in variants:
+            if variant and any(variant in hay for hay in haystacks):
+                return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # 文件名解析
 # ---------------------------------------------------------------------------
@@ -429,13 +450,43 @@ QUALITY_RE = re.compile(
 )
 
 # 剧集：S01E02 / S01.E02 / S01E02 / 1x02 / 第1季第2集 / 第2集 / EP02
-_EP_SE_RE = re.compile(r"(?i)s(\d{1,2})[ ._-]*e[px]?(\d{1,3})(?![0-9])")
-_EP_X_RE = re.compile(r"(?i)(?<!\d)(\d{1,2})x(\d{1,3})(?!\d)")
+_EP_SE_RE = re.compile(r"(?i)s(\d{1,2})[ ._-]*e[px]?(\d{1,4})(?![0-9])")
+_EP_X_RE = re.compile(r"(?i)(?<!\d)(\d{1,2})x(\d{1,4})(?!\d)")
 _EP_CN_BOTH_RE = re.compile(r"第\s*([0-9一二三四五六七八九十百]{1,4})\s*季\s*[. _\-]*第\s*([0-9一二三四五六七八九十百]{1,4})\s*[集话話]")
 _EP_CN_RE = re.compile(r"第\s*([0-9一二三四五六七八九十百]{1,4})\s*[集话話]")
-_EP_BARE_RE = re.compile(r"^\d{1,3}$")
+_EP_BARE_RE = re.compile(r"^\d{1,4}$")
 # 独立的 EP02 / E02 token（前面不能紧跟字母数字，避免把 Se7en 之类误判为集数）
-_EP_TOKEN_RE = re.compile(r"(?i)(?<![a-z0-9])(?:episode|ep|e)[ ._-]?(\d{1,3})(?![0-9])")
+_EP_TOKEN_RE = re.compile(r"(?i)(?<![a-z0-9])(?:episode|ep|e)[ ._-]?(\d{1,4})(?![0-9])")
+# 方括号/书名号包住的集数：如 [01]、【02】、[03v2]
+_EP_BRACKET_RE = re.compile(r"[\[【]\s*(\d{1,4})(?:\s*[vV]\d+)?\s*[\]】]")
+# 半集/特别篇编号，如 08.5.strm、13.5.strm、假面骑士零一 35.5 新创华版.strm
+_EP_HALF_RE = re.compile(r"(?<![0-9A-Za-z])(\d{1,4})\.5(?![0-9])")
+# 文件名中的独立数字（前后不是字母/数字/中文），如 "Kamen Rider Black 01 (BD)"
+_EP_STANDALONE_RE = re.compile(r"(?<![A-Za-z0-9\u4e00-\u9fff])(\d{1,4})(?![0-9A-Za-z\u4e00-\u9fff])")
+_NON_EPISODE_NUMBERS = {480, 576, 720, 1080, 2160}
+_SPECIAL_MARKERS_RE = re.compile(
+    r"(?i)(剧场版|劇場版|特别篇|特別篇|超战斗|超電王|超电王|三部曲|导演剪辑|导演剪接|总集篇|花絮|预告"
+    r"|(?<![a-z])(?:movie|ova|oav|sp\d*|hyper[ ._-]?battle)(?![a-z]))"
+)
+_NUMBER_RANGE_NEIGHBORS = "-–—~～×"
+_TV_CONTEXT_DIR_NAMES = {
+    "tv", "tv shows", "tvshows", "tv series", "series", "shows",
+    "anime", "动漫", "動漫", "动画", "動畫", "番剧", "番劇",
+    "剧集", "电视剧", "连续剧", "剧集库",
+}
+
+
+def _is_episode_number(num: int, *, allow_four_digit: bool = False) -> bool:
+    if num <= 0 or num in _NON_EPISODE_NUMBERS:
+        return False
+    if not allow_four_digit and num > 999:
+        return False
+    # 四位数字可能是年份，不作为集数
+    import datetime
+
+    if 1900 <= num <= datetime.date.today().year + 1:
+        return False
+    return True
 
 _CN_NUM = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 
@@ -549,9 +600,12 @@ def _is_generic_dir(name: str) -> bool:
         return True
     if s in GENERIC_DIR_NAMES:
         return True
-    if re.fullmatch(r"(?:season|series|s|disc|disk|cd)[ ._-]*\d+", s):
+    if re.fullmatch(r"(?:disc|disk|cd)[ ._-]*\d+", s):
         return True
-    if re.fullmatch(r"第\s*[0-9一二三四五六七八九十百]+\s*季", s):
+    # 季目录允许带语言/版本后缀，如 S01.国语、Season 1 中字、第1季 国语
+    if re.match(r"(?i)^(?:season|series|s)[ ._-]*\d{1,2}(?=$|[ ._-]|[\u4e00-\u9fff])", s):
+        return True
+    if re.match(r"^第\s*[0-9一二三四五六七八九十百]+\s*季(?=$|[ ._-]|[\u4e00-\u9fff])", s):
         return True
     return False
 
@@ -560,10 +614,10 @@ def _season_from_dir(name: str) -> Optional[int]:
     s = (name or "").strip()
     if not s:
         return None
-    m = re.fullmatch(r"(?i)(?:season|series|s)[ ._-]*(\d{1,2})", s)
+    m = re.match(r"(?i)^(?:season|series|s)[ ._-]*(\d{1,2})(?=$|[ ._-]|[\u4e00-\u9fff])", s)
     if m:
         return int(m.group(1))
-    m = re.fullmatch(r"第\s*([0-9一二三四五六七八九十百]{1,4})\s*季", s)
+    m = re.match(r"^第\s*([0-9一二三四五六七八九十百]{1,4})\s*季(?=$|[ ._-]|[\u4e00-\u9fff])", s)
     if m:
         return _cn_to_int(m.group(1))
     if s.lower() in ("specials", "special", "sp", "特别篇", "番外"):
@@ -580,18 +634,29 @@ class ParsedMedia:
     episode: Optional[int] = None
 
 
+def _is_tv_context(path: str) -> bool:
+    """路径里是否包含 TV/剧集/动漫 等剧集根目录标识（用于判断无标准标记的文件是否按剧集解析）。"""
+    try:
+        parts = Path(path).parts
+    except Exception:
+        parts = path.replace("\\", "/").split("/")
+    return any(str(part).strip().lower() in _TV_CONTEXT_DIR_NAMES for part in parts)
+
+
 def parse_media_filename(path: str) -> ParsedMedia:
     """仅根据文件路径/文件名推断影片信息（无 Emby 元数据时的兜底）。"""
     p = Path(path)
     stem = p.stem
     parent = p.parent.name
     grand = p.parent.parent.name
+    tv_context = _is_tv_context(path)
 
     # ---------------- 剧集 ----------------
     season: Optional[int] = None
     episode: Optional[int] = None
     prefix: Optional[str] = None
     m = None
+    pat = None
     for pat in (_EP_SE_RE, _EP_X_RE, _EP_CN_BOTH_RE):
         m = pat.search(stem)
         if m:
@@ -614,12 +679,53 @@ def parse_media_filename(path: str) -> ParsedMedia:
             if em:
                 episode = int(em.group(1))
                 prefix = stem[:em.start()]
-            if episode is None and _EP_BARE_RE.match(stem) and _season_from_dir(parent) is not None:
-                episode = int(stem)
+
+    parent_season = _season_from_dir(parent)
+    # 剧集目录下的常见非标准命名：
+    #   [字幕组][剧名][01][1080P].strm / 【字幕组】【剧名】【01】...
+    #   Kamen Rider Black 01 (BD).strm / 假面骑士零一 01 新创华版.strm
+    #   01.strm / 08.5.strm
+    if episode is None and (tv_context or parent_season is not None):
+        for bm in _EP_BRACKET_RE.finditer(stem):
+            num = int(bm.group(1))
+            if _is_episode_number(num, allow_four_digit=True):
+                episode = num
+                prefix = stem[:bm.start()]
+                break
+        if episode is None:
+            half_m = _EP_HALF_RE.search(stem)
+            if half_m and _is_episode_number(int(half_m.group(1)), allow_four_digit=True):
+                episode = int(half_m.group(1))
+                prefix = stem[:half_m.start()]
+        if episode is None and _EP_BARE_RE.match(stem):
+            num = int(stem)
+            if _is_episode_number(num, allow_four_digit=True):
+                episode = num
                 prefix = ""
+        if episode is None and not _SPECIAL_MARKERS_RE.search(stem):
+            # 排除剧名目录里的数字（如 "假面骑士 555 (2003)" 中的 555）
+            show_dir = parent if parent_season is None else grand
+            show_nums = {int(x) for x in re.findall(r"\d+", show_dir)}
+            candidates: list[tuple[int, re.Match]] = []
+            for sm in _EP_STANDALONE_RE.finditer(stem):
+                num = int(sm.group(1))
+                if num in show_nums or not _is_episode_number(num, allow_four_digit=True):
+                    continue
+                before = stem[sm.start() - 1] if sm.start() > 0 else ""
+                after = stem[sm.end()] if sm.end() < len(stem) else ""
+                if (before and before in _NUMBER_RANGE_NEIGHBORS) or (after and after in _NUMBER_RANGE_NEIGHBORS):
+                    continue
+                # 排除 5.1 这类版本号/声道号
+                if (before == "." and sm.start() >= 2 and stem[sm.start() - 2].isdigit()) or (
+                    after == "." and sm.end() + 1 < len(stem) and stem[sm.end() + 1].isdigit()
+                ):
+                    continue
+                candidates.append((num, sm))
+            if candidates:
+                episode, sm = candidates[-1]
+                prefix = stem[:sm.start()]
 
     if episode is not None:
-        parent_season = _season_from_dir(parent)
         if season is None:
             if parent_season is not None:
                 season = parent_season
@@ -627,20 +733,25 @@ def parse_media_filename(path: str) -> ParsedMedia:
                 season = 0
             else:
                 season = 1
-        title, year = "", None
+        # 剧集目录优先级高于文件名前缀：如 假面骑士 V3 (1973)/Season 01/V3 22 BD.strm
+        # 避免把 "V3" 当成完整剧名；无剧集目录时再用文件名前缀解析。
+        parent_is_season = parent_season is not None or parent.lower() in ("specials", "special", "sp", "特别篇", "番外")
+        series_dir = grand if parent_is_season else parent
+        if (not series_dir or _is_generic_dir(series_dir)) and grand and not _is_generic_dir(grand):
+            series_dir = grand
+        folder_title, folder_year = "", None
+        if series_dir and not _is_generic_dir(series_dir):
+            folder_title, folder_year = _parse_folder_title(series_dir)
+        prefix_title, prefix_year = "", None
         if prefix and prefix.strip():
-            title, year = _parse_movie_text(prefix)
+            prefix_title, prefix_year = _parse_movie_text(prefix)
+        title, year = "", None
+        if folder_title:
+            title, year = folder_title, folder_year
+        elif prefix_title:
+            title, year = prefix_title, prefix_year
         if not title:
-            # 从上级目录取剧名：Show/Season 1/x.mkv 或 Show/S01E02.mkv
-            parent_is_season = parent_season is not None or parent.lower() in ("specials", "special", "sp", "特别篇", "番外")
-            series_dir = grand if parent_is_season else parent
-            if (not series_dir or _is_generic_dir(series_dir)) and grand and not _is_generic_dir(grand):
-                series_dir = grand
-            title, y = _parse_folder_title(series_dir)
-            if year is None:
-                year = y
-            if not title:
-                title = _clean_title(stem)
+            title = _clean_title(stem)
         if year is None:
             for text in (prefix or "", grand, parent):
                 y = extract_year(text)
@@ -675,6 +786,8 @@ def is_meaningful_name(stem: str) -> bool:
     text = _EP_CN_RE.sub(" ", text)
     text = _YEAR_RE.sub(" ", text)
     text = QUALITY_RE.sub(" ", text)
+    # 语言/字幕标记不算标题信息，如 "S01E772.国语" 去掉后没有片名
+    text = re.sub(r"(国语|國語|粤语|粵語|双语|雙語|中字|中文字幕|中英字幕|简繁|繁简|简体|繁体|繁體|简中|繁中)", " ", text)
     cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
     latin_text = "".join(re.findall(r"[A-Za-z]+", text)).lower()
     if cjk < 2 and latin_text in {"movie", "video", "film", "index", "main", "media", "play", "title", "episode", "show"}:

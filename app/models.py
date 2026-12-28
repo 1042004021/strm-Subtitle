@@ -117,6 +117,8 @@ class RunStats:
     would_download: int = 0
     skipped_invalid: int = 0
     skipped_missing_file: int = 0
+    skipped_whitelist: int = 0
+    skipped_domestic: int = 0
     provider_errors: int = 0
     emby_items: int = 0
     duration_s: float = 0.0
@@ -127,5 +129,6 @@ class RunStats:
             f"缺失 {self.missing_items}；下载 {self.downloaded}，"
             f"无结果 {self.no_result}，失败 {self.failed}，等待重试 {self.retry_later}，"
             f"延后 {self.deferred}，跳过无效 {self.skipped_invalid}，"
-            f"本地缺失 {self.skipped_missing_file}，耗时 {self.duration_s:.1f}s"
+            f"本地缺失 {self.skipped_missing_file}，跳过名单 {self.skipped_whitelist}，"
+            f"跳过国内 {self.skipped_domestic}，耗时 {self.duration_s:.1f}s"
         )
